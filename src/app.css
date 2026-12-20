@@ -1,3 +1,79 @@
 @import "tailwindcss";
 
-@custom-variant dark (&:is(.dark *));
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+	--font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+	--font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+	--font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+	html {
+		font-family: var(--font-sans);
+		scroll-behavior: smooth;
+	}
+
+	h1,
+	h2,
+	h3,
+	.font-display {
+		font-family: var(--font-display);
+		text-wrap: balance;
+	}
+
+	.tabular-nums {
+		font-variant-numeric: tabular-nums;
+	}
+
+	.dark {
+		color-scheme: dark;
+	}
+
+	.dark body {
+		letter-spacing: 0.008em;
+	}
+
+	:focus-visible {
+		outline: 2px solid #0f62fe;
+		outline-offset: 2px;
+	}
+
+	.dark :focus-visible {
+		outline-color: #60a5fa;
+	}
+}
+
+/* Subtle range input polish across browsers */
+input[type="range"] {
+	height: 6px;
+	border-radius: 9999px;
+	accent-color: #0f62fe;
+}
+
+.dark input[type="range"] {
+	accent-color: #60a5fa;
+}
+
+/* Thin subtle scrollbar for horizontal hourly strip */
+.no-scrollbar::-webkit-scrollbar {
+	height: 6px;
+}
+.no-scrollbar::-webkit-scrollbar-track {
+	background: transparent;
+}
+.no-scrollbar::-webkit-scrollbar-thumb {
+	background: rgba(148, 163, 184, 0.35);
+	border-radius: 9999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}

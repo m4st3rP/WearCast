@@ -1,41 +1,105 @@
 import { writable } from 'svelte/store';
 import { browser } from '$app/environment';
 
+export interface SavedCity {
+	name: string;
+	country: string;
+	lat: number;
+	lon: number;
+}
+
 export interface LocationState {
 	lat: number | null;
 	lon: number | null;
 	name: string | null;
+	country: string | null;
+	isDefaultPreview: boolean;
 	error: string | null;
 	loading: boolean;
-	searchResults: Array<{ name: string; lat: number; lon: number; country: string }> | null;
+	searchResults: SavedCity[] | null;
+	savedCities: SavedCity[];
 }
 
+export const QUICK_CITIES: SavedCity[] = [
+	{ name: 'Berlin', country: 'Germany', lat: 52.52, lon: 13.405 },
+	{ name: 'London', country: 'United Kingdom', lat: 51.5074, lon: -0.1278 },
+	{ name: 'New York', country: 'United States', lat: 40.7128, lon: -74.006 },
+	{ name: 'Tokyo', country: 'Japan', lat: 35.6762, lon: 139.6503 },
+	{ name: 'Zurich', country: 'Switzerland', lat: 47.3769, lon: 8.5417 }
+];
+
 const defaultLocation: LocationState = {
-	lat: null,
-	lon: null,
-	name: null,
+	lat: QUICK_CITIES[0].lat,
+	lon: QUICK_CITIES[0].lon,
+	name: QUICK_CITIES[0].name,
+	country: QUICK_CITIES[0].country,
+	isDefaultPreview: true,
 	error: null,
 	loading: false,
-	searchResults: null
+	searchResults: null,
+	savedCities: QUICK_CITIES.slice(0, 3)
 };
 
-const initial = browser
-	? JSON.parse(window.localStorage.getItem('wearcast-location') || 'null') || defaultLocation
-	: defaultLocation;
+function loadInitialLocation(): LocationState {
+	if (!browser) return defaultLocation;
+	try {
+		const raw = window.localStorage.getItem('wearcast-location');
+		if (!raw) return defaultLocation;
+		const parsed = JSON.parse(raw);
+		if (typeof parsed?.lat === 'number' && typeof parsed?.lon === 'number') {
+			return {
+				...defaultLocation,
+				lat: parsed.lat,
+				lon: parsed.lon,
+				name: parsed.name || 'Saved Location',
+				country: parsed.country || null,
+				isDefaultPreview: Boolean(parsed.isDefaultPreview),
+				savedCities:
+					Array.isArray(parsed.savedCities) && parsed.savedCities.length > 0
+						? parsed.savedCities
+						: defaultLocation.savedCities
+			};
+		}
+		return defaultLocation;
+	} catch {
+		return defaultLocation;
+	}
+}
 
-export const location = writable<LocationState>(initial);
+export const location = writable<LocationState>(loadInitialLocation());
 
 if (browser) {
 	location.subscribe((value) => {
 		if (value.lat !== null && value.lon !== null) {
-			window.localStorage.setItem('wearcast-location', JSON.stringify({ lat: value.lat, lon: value.lon, name: value.name, error: null, loading: false, searchResults: null }));
+			try {
+				window.localStorage.setItem(
+					'wearcast-location',
+					JSON.stringify({
+						lat: value.lat,
+						lon: value.lon,
+						name: value.name,
+						country: value.country,
+						isDefaultPreview: value.isDefaultPreview,
+						savedCities: value.savedCities
+					})
+				);
+			} catch {
+				// Ignore storage errors
+			}
 		}
 	});
 }
 
+function upsertSavedCity(existing: SavedCity[], city: SavedCity): SavedCity[] {
+	const filtered = existing.filter(
+		(c) => Math.abs(c.lat - city.lat) > 0.02 || Math.abs(c.lon - city.lon) > 0.02
+	);
+	return [city, ...filtered].slice(0, 6);
+}
+
 export function requestLocation() {
 	if (!browser || !('geolocation' in navigator)) {
-		location.update((l) => ({ ...l, error: 'Geolocation not supported' }));
+		location.update((l) => ({ ...l, error: 'Geolocation is not supported on this device.' }));
 		return;
 	}
 
@@ -43,50 +107,102 @@ export function requestLocation() {
 
 	navigator.geolocation.getCurrentPosition(
 		(position) => {
-			location.set({
-				lat: position.coords.latitude,
-				lon: position.coords.longitude,
+			const lat = Math.round(position.coords.latitude * 1000) / 1000;
+			const lon = Math.round(position.coords.longitude * 1000) / 1000;
+			location.update((l) => ({
+				...l,
+				lat,
+				lon,
 				name: 'Current Location',
+				country: `${lat.toFixed(2)}, ${lon.toFixed(2)}`,
+				isDefaultPreview: false,
 				error: null,
 				loading: false,
 				searchResults: null
-			});
+			}));
 		},
 		(error) => {
-			location.update((l) => ({ ...l, loading: false, error: error.message }));
-		}
+			location.update((l) => ({
+				...l,
+				loading: false,
+				error: error.message || 'Unable to read GPS location. Try searching for your city.'
+			}));
+		},
+		{ enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 }
 	);
 }
 
 export async function searchLocation(query: string) {
-	if (!query) return;
+	const trimmed = query.trim();
+	if (!trimmed) {
+		location.update((l) => ({ ...l, error: 'Enter a city name to search.', searchResults: null }));
+		return;
+	}
 	location.update((l) => ({ ...l, loading: true, error: null }));
 	try {
-		const res = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=5&language=en&format=json`);
+		const res = await fetch(
+			`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(trimmed)}&count=6&language=en&format=json`
+		);
+		if (!res.ok) throw new Error('Geocoding unavailable');
 		const data = await res.json();
 		if (data.results && data.results.length > 0) {
-			const results = data.results.map((r: any) => ({
-				name: r.name,
-				lat: r.latitude,
-				lon: r.longitude,
-				country: r.country || ''
-			}));
-			location.update((l) => ({ ...l, searchResults: results, loading: false }));
+			const results: SavedCity[] = data.results.map(
+				(r: { name: string; latitude: number; longitude: number; country?: string; admin1?: string }) => ({
+					name: r.name,
+					lat: r.latitude,
+					lon: r.longitude,
+					country: [r.admin1, r.country].filter(Boolean).join(', ')
+				})
+			);
+			location.update((l) => ({ ...l, searchResults: results, loading: false, error: null }));
 		} else {
-			location.update((l) => ({ ...l, error: 'No locations found', loading: false, searchResults: [] }));
+			location.update((l) => ({
+				...l,
+				error: `No cities matched "${trimmed}".`,
+				loading: false,
+				searchResults: []
+			}));
 		}
-	} catch (e: any) {
-		location.update((l) => ({ ...l, error: 'Search failed', loading: false }));
+	} catch {
+		// Offline fallback against built-in quick cities
+		const localMatches = QUICK_CITIES.filter(
+			(c) =>
+				c.name.toLowerCase().includes(trimmed.toLowerCase()) ||
+				c.country.toLowerCase().includes(trimmed.toLowerCase())
+		);
+		if (localMatches.length > 0) {
+			location.update((l) => ({
+				...l,
+				searchResults: localMatches,
+				loading: false,
+				error: null
+			}));
+		} else {
+			location.update((l) => ({
+				...l,
+				error: 'Could not reach city search. Check your connection or pick a saved city.',
+				loading: false,
+				searchResults: null
+			}));
+		}
 	}
 }
 
-export function setLocationManual(name: string, lat: number, lon: number) {
-	location.set({
+export function setLocationManual(name: string, lat: number, lon: number, country = '') {
+	location.update((l) => ({
+		...l,
 		lat,
 		lon,
 		name,
+		country: country || null,
+		isDefaultPreview: false,
 		error: null,
 		loading: false,
-		searchResults: null
-	});
+		searchResults: null,
+		savedCities: upsertSavedCity(l.savedCities, { name, country, lat, lon })
+	}));
+}
+
+export function clearSearchResults() {
+	location.update((l) => ({ ...l, searchResults: null, error: null }));
 }

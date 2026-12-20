@@ -1,147 +1,418 @@
 import type { WeatherData } from './weather';
-import type { Preferences } from '../stores/preferences';
+import { fahrenheitToCelsius, getThermalBand, type ThermalBand } from './utci';
 
-export interface Recommendation {
+export type ActivityProfile = 'casual' | 'commute' | 'active';
+
+export interface RecommendationPreferences {
+	shortsTemp: number;
+	sweaterTemp: number;
+	jacketTemp: number;
+	heavyJacketTemp: number;
+	accessoriesTemp: number;
+	umbrellaProb: number;
+	unitSystem: 'metric' | 'imperial';
+	sensitivity: number; // Always stored in °C (-5 to +5; positive = feels colder)
+	activityProfile: ActivityProfile;
+}
+
+export type GarmentIconKind =
+	| 'tshirt'
+	| 'sweater'
+	| 'light-jacket'
+	| 'rain-jacket'
+	| 'heavy-jacket'
+	| 'shorts'
+	| 'pants'
+	| 'footwear'
+	| 'umbrella'
+	| 'accessories';
+
+export interface OutfitSnapshot {
+	tops: string;
+	topIcon: GarmentIconKind;
+	outerLayer: string;
+	bottoms: string;
+	bottomIcon: GarmentIconKind;
+	footwear: string;
+	accessories: string[];
+	accessoriesText: string;
+	perceivedUtciC: number;
+	thermalBand: ThermalBand;
+	comfortPositionPct: number;
+	nextTierHint: string;
+	isRaining: boolean;
+	isWindy: boolean;
+	isHighUv: boolean;
+}
+
+export interface DayPhaseOutfit {
+	label: string;
+	timeRange: string;
+	utci: number;
+	precipProb: number;
 	tops: string;
 	bottoms: string;
-	accessories: string;
+}
+
+export interface Recommendation extends OutfitSnapshot {
 	summary: string;
+	layeringAdvice: string | null;
+	phases: DayPhaseOutfit[];
+	advisories: string[];
+}
+
+export const ACTIVITY_METABOLIC_SHIFT_C: Record<ActivityProfile, number> = {
+	casual: 0,
+	commute: 2.0,
+	active: 5.5
+};
+
+function toCelsius(temp: number, unitSystem: 'metric' | 'imperial'): number {
+	return unitSystem === 'metric' ? temp : fahrenheitToCelsius(temp);
+}
+
+function deltaCToDisplay(deltaC: number, unitSystem: 'metric' | 'imperial'): string {
+	const val = unitSystem === 'imperial' ? deltaC * 1.8 : deltaC;
+	const rounded = Math.max(1, Math.round(val));
+	return `${rounded}${unitSystem === 'imperial' ? '°F' : '°C'}`;
+}
+
+function windToKmh(windSpeed: number, unitSystem: 'metric' | 'imperial'): number {
+	return unitSystem === 'metric' ? windSpeed : windSpeed * 1.60934;
 }
 
 /**
- * Calculates the required CLO value based on UTCI.
- * Derived from the heat balance equation where 1 CLO is comfortable at 21°C.
- * Heuristic: Every 1°C below 21°C requires ~0.15 additional CLO.
+ * Maps perceived UTCI (°C) onto a 0..100 scale spanning -10°C (Freezing) to +32°C (Hot)
+ * for the Today dashboard's UTCI Comfort Band Scale.
  */
-function calculateRequiredClo(utciCelsius: number): number {
-	const comfortTemp = 21;
-	if (utciCelsius >= comfortTemp) return 0.1; // Minimum for decency
-	return 0.1 + (comfortTemp - utciCelsius) * 0.15;
+export function calculateComfortPositionPct(perceivedUtciC: number): number {
+	const minC = -10;
+	const maxC = 32;
+	const pct = ((perceivedUtciC - minC) / (maxC - minC)) * 100;
+	return Math.round(Math.max(2, Math.min(98, pct)));
 }
 
-export function getRecommendation(weather: WeatherData, prefs: Preferences): Recommendation {
-	const hourly = weather.hourly;
+function buildNextTierHint(
+	perceivedUtciC: number,
+	thresholdsC: {
+		heavyJacket: number;
+		jacket: number;
+		sweater: number;
+		shorts: number;
+	},
+	unitSystem: 'metric' | 'imperial'
+): string {
+	if (perceivedUtciC <= thresholdsC.heavyJacket) {
+		const diff = thresholdsC.heavyJacket - perceivedUtciC + 0.5;
+		return `${deltaCToDisplay(diff, unitSystem)} warmer switches to Light Jacket`;
+	}
+	if (perceivedUtciC <= thresholdsC.jacket) {
+		const toCooler = perceivedUtciC - thresholdsC.heavyJacket;
+		const toWarmer = thresholdsC.jacket - perceivedUtciC + 0.5;
+		if (toCooler <= toWarmer) {
+			return `${deltaCToDisplay(toCooler, unitSystem)} cooler switches to Heavy Winter Coat`;
+		}
+		return `${deltaCToDisplay(toWarmer, unitSystem)} warmer switches to Sweater / Hoodie`;
+	}
+	if (perceivedUtciC <= thresholdsC.sweater) {
+		const toCooler = perceivedUtciC - thresholdsC.jacket;
+		const toWarmer = thresholdsC.sweater - perceivedUtciC + 0.5;
+		if (toCooler <= toWarmer) {
+			return `${deltaCToDisplay(toCooler, unitSystem)} cooler switches to Light Jacket`;
+		}
+		return `${deltaCToDisplay(toWarmer, unitSystem)} warmer switches to T-Shirt`;
+	}
+	if (perceivedUtciC < thresholdsC.shorts) {
+		const toShorts = thresholdsC.shorts - perceivedUtciC;
+		return `${deltaCToDisplay(toShorts, unitSystem)} warmer switches to Shorts`;
+	}
+	const toCooler = perceivedUtciC - thresholdsC.shorts;
+	return `${deltaCToDisplay(toCooler, unitSystem)} cooler switches to Long Pants`;
+}
 
-	if (hourly.temp.length === 0) {
-		return {
-			tops: 'Unknown',
-			bottoms: 'Unknown',
-			accessories: 'Unknown',
-			summary: 'Weather data unavailable.'
-		};
+/**
+ * Pure UTCI-only outfit recommendation for a single point in time.
+ * Every clothing boundary maps directly to the user's temperature thresholds without
+ * secondary CLO overrides.
+ */
+export function getPointRecommendation(
+	input: {
+		utci: number;
+		precipProb: number;
+		windSpeed?: number;
+		uvIndex?: number;
+	},
+	prefs: RecommendationPreferences,
+	activityOverride?: ActivityProfile
+): OutfitSnapshot {
+	const activity = activityOverride ?? prefs.activityProfile ?? 'casual';
+	const utciC = toCelsius(input.utci, prefs.unitSystem);
+	const windKmh = windToKmh(input.windSpeed ?? 0, prefs.unitSystem);
+	const uvIndex = input.uvIndex ?? 0;
+
+	const shortsTempC = toCelsius(prefs.shortsTemp, prefs.unitSystem);
+	const sweaterTempC = toCelsius(prefs.sweaterTemp, prefs.unitSystem);
+	const jacketTempC = toCelsius(prefs.jacketTemp, prefs.unitSystem);
+	const heavyJacketTempC = toCelsius(prefs.heavyJacketTemp, prefs.unitSystem);
+	const accessoriesTempC = toCelsius(prefs.accessoriesTemp, prefs.unitSystem);
+
+	// Positive sensitivity means the user feels colder (subtracts from UTCI);
+	// higher activity generates metabolic warmth (adds to effective UTCI).
+	const metabolicShift = ACTIVITY_METABOLIC_SHIFT_C[activity] ?? 0;
+	const perceivedUtciC = Math.round((utciC - (prefs.sensitivity || 0) + metabolicShift) * 10) / 10;
+
+	const isRaining = input.precipProb >= prefs.umbrellaProb;
+	const isWindy = windKmh >= 24;
+	const isHighUv = uvIndex >= 5;
+
+	// Bottoms selection
+	const wearShorts = perceivedUtciC >= shortsTempC;
+	let bottoms = wearShorts ? 'Shorts' : 'Long Pants';
+	const bottomIcon: GarmentIconKind = wearShorts ? 'shorts' : 'pants';
+
+	if (!wearShorts && perceivedUtciC <= heavyJacketTempC - 6) {
+		bottoms = 'Insulated / Lined Pants';
 	}
 
-	const getClothingForUtci = (rawUtci: number, precipProb: number) => {
-		const isMetric = prefs.unitSystem === 'metric';
+	// Tops & outer shell strictly driven by effective UTCI thresholds + weather modifiers
+	let tops = 'T-Shirt';
+	let outerLayer = 'No outer layer needed';
+	let topIcon: GarmentIconKind = 'tshirt';
 
-		// 1. Convert UTCI to Celsius for consistent calculation
-		const utciCelsius = isMetric ? rawUtci : (rawUtci - 32) * 5 / 9;
-
-		// 2. Convert all preference thresholds to Celsius for comparison
-		const toCelsius = (temp: number) => isMetric ? temp : (temp - 32) * 5 / 9;
-		const shortsTempC = toCelsius(prefs.shortsTemp);
-		const jacketTempC = toCelsius(prefs.jacketTemp);
-		const sweaterTempC = toCelsius(prefs.sweaterTemp);
-		const heavyJacketTempC = toCelsius(prefs.heavyJacketTemp);
-		const accessoriesTempC = toCelsius(prefs.accessoriesTemp);
-
-		// 3. Apply sensitivity offset (stored in Celsius)
-		// Positive sensitivity means user feels colder, effectively lowering the perceived UTCI.
-		const perceivedUtciC = utciCelsius - (prefs.sensitivity || 0);
-
-		// 4. Calculate required insulation (CLO)
-		const requiredClo = calculateRequiredClo(perceivedUtciC);
-
-		let tops = 'T-shirt';
-		let bottoms = 'Shorts';
-		let accessories: string[] = [];
-
-		const isRaining = precipProb >= prefs.umbrellaProb;
-		const { cloValues } = prefs;
-
-		// 5. Bottoms logic
-		if (cloValues.longPants >= requiredClo * 0.4 || perceivedUtciC < shortsTempC) {
-			bottoms = 'Long Pants';
-		}
-
-		// 6. Tops logic (Layering)
-		const tshirtClo = cloValues.tshirt;
-		const sweaterClo = cloValues.sweater;
-		const lightJacketClo = cloValues.lightJacket;
-		const heavyJacketClo = cloValues.heavyJacket;
-
-		const totalRequiredTopsClo = requiredClo - (bottoms === 'Long Pants' ? cloValues.longPants : cloValues.shortPants);
-
-		if (perceivedUtciC <= heavyJacketTempC || totalRequiredTopsClo > (sweaterClo + heavyJacketClo) * 0.8) {
-			tops = 'Sweater & Heavy Jacket';
-		} else if (perceivedUtciC <= jacketTempC || totalRequiredTopsClo > (sweaterClo + lightJacketClo) * 0.8) {
-			tops = isRaining ? 'Sweater & Rain Jacket' : 'Sweater & Light Jacket';
-		} else if (perceivedUtciC <= sweaterTempC || totalRequiredTopsClo > (tshirtClo + lightJacketClo) * 0.8 || totalRequiredTopsClo > sweaterClo * 0.9) {
-			if (isRaining) {
-				tops = 'T-shirt & Rain Jacket';
-			} else if (perceivedUtciC <= jacketTempC) {
-				tops = 'T-shirt & Light Jacket';
-			} else {
-				tops = 'Sweater / Hoodie';
-			}
-		} else {
-			tops = isRaining ? 'T-shirt & Rain Jacket' : 'T-shirt';
-		}
-
-		// 7. Accessories logic
-		if (perceivedUtciC <= accessoriesTempC) {
-			if (cloValues.gloves > 0) accessories.push('Gloves 🧤');
-			if (cloValues.hat > 0) accessories.push('Beanie/Hat 🧢');
-		}
-
+	if (perceivedUtciC <= heavyJacketTempC) {
+		tops = isRaining ? 'Sweater & Insulated Waterproof Coat' : 'Sweater & Heavy Winter Coat';
+		outerLayer = isRaining ? 'Insulated Waterproof Coat' : 'Heavy Winter Coat';
+		topIcon = 'heavy-jacket';
+	} else if (perceivedUtciC <= jacketTempC) {
 		if (isRaining) {
-			accessories.push('Umbrella ☂️');
+			tops = activity === 'active' ? 'Long Sleeve & Rain Shell' : 'Sweater & Rain Jacket';
+			outerLayer = 'Waterproof Rain Shell';
+			topIcon = 'rain-jacket';
+		} else if (isWindy || activity === 'active') {
+			tops = activity === 'active' ? 'Long Sleeve & Wind Shell' : 'Sweater & Windbreaker';
+			outerLayer = 'Windproof Shell Jacket';
+			topIcon = 'light-jacket';
+		} else {
+			tops = 'Sweater & Light Jacket';
+			outerLayer = 'Light Jacket';
+			topIcon = 'light-jacket';
 		}
-
-		return { tops, bottoms, accessories: accessories.join(', ') || 'No accessories needed' };
-	};
-
-	const currentClothing = getClothingForUtci(weather.current.utci, weather.daily.precipProbMax || 0);
-
-	// Analyze hourly ranges
-	const hourlyUtcis = hourly.utci;
-	const minUtci = Math.min(...hourlyUtcis);
-	const maxUtci = Math.max(...hourlyUtcis);
-	const maxPrecip = Math.max(...hourly.precipProb);
-
-	const minClothing = getClothingForUtci(minUtci, maxPrecip);
-	const maxClothing = getClothingForUtci(maxUtci, maxPrecip);
-
-	let tops = currentClothing.tops;
-	let bottoms = currentClothing.bottoms;
-	let accessories = currentClothing.accessories;
-	let summaryParts = [];
-
-	if (minClothing.tops !== maxClothing.tops) {
-		tops = `${minClothing.tops} (Morning) → ${maxClothing.tops} (Afternoon)`;
-		summaryParts.push(`Tops will change from ${minClothing.tops} to ${maxClothing.tops}.`);
+	} else if (perceivedUtciC <= sweaterTempC) {
+		if (isRaining) {
+			tops = 'T-Shirt & Rain Jacket';
+			outerLayer = 'Breathable Rain Shell';
+			topIcon = 'rain-jacket';
+		} else if (isWindy) {
+			tops = 'Long Sleeve & Light Wind Shell';
+			outerLayer = 'Light Wind Shell';
+			topIcon = 'light-jacket';
+		} else {
+			tops = activity === 'active' ? 'Breathable Long-Sleeve Top' : 'Sweater / Hoodie';
+			outerLayer = 'Mid-layer only';
+			topIcon = 'sweater';
+		}
 	} else {
-		summaryParts.push(`Wear a ${tops}.`);
+		if (isRaining) {
+			tops = 'T-Shirt & Light Rain Shell';
+			outerLayer = 'Packable Rain Shell';
+			topIcon = 'rain-jacket';
+		} else {
+			tops = activity === 'active' ? 'Moisture-Wicking Tee' : 'T-Shirt';
+			outerLayer = 'No outer layer needed';
+			topIcon = 'tshirt';
+		}
 	}
 
-	if (minClothing.bottoms !== maxClothing.bottoms) {
-		bottoms = `${minClothing.bottoms} → ${maxClothing.bottoms}`;
-		summaryParts.push(`You might want to switch from ${minClothing.bottoms} to ${maxClothing.bottoms} later.`);
-	} else {
-		summaryParts.push(`${bottoms} should be fine all day.`);
+	// Footwear guidance
+	let footwear = 'Everyday Sneakers';
+	if (perceivedUtciC <= heavyJacketTempC - 2) {
+		footwear = 'Insulated Boots & Warm Socks';
+	} else if (isRaining) {
+		footwear = 'Waterproof Shoes or Boots';
+	} else if (activity === 'active') {
+		footwear = 'Breathable Running Shoes';
+	} else if (perceivedUtciC >= shortsTempC + 5) {
+		footwear = 'Light Breathable Sneakers or Sandals';
 	}
 
-	if (maxPrecip >= prefs.umbrellaProb) {
-		summaryParts.push('High chance of rain, bring an umbrella!');
-		if (!accessories.includes('Umbrella')) {
-			accessories = accessories === 'No accessories needed' ? 'Umbrella ☂️' : accessories + ', Umbrella ☂️';
+	// Accessories
+	const accessories: string[] = [];
+	if (perceivedUtciC <= accessoriesTempC) {
+		accessories.push('Warm Gloves', 'Beanie / Knit Hat');
+		if (perceivedUtciC <= accessoriesTempC - 4) {
+			accessories.push('Scarf or Neck Gaiter');
 		}
+	}
+
+	if (isRaining) {
+		accessories.push('Compact Umbrella');
+	}
+	if (isHighUv && !isRaining) {
+		accessories.push('Sunglasses & SPF');
 	}
 
 	return {
 		tops,
+		topIcon,
+		outerLayer,
 		bottoms,
+		bottomIcon,
+		footwear,
 		accessories,
-		summary: summaryParts.join(' ')
+		accessoriesText: accessories.length > 0 ? accessories.join(' · ') : 'None needed',
+		perceivedUtciC,
+		thermalBand: getThermalBand(perceivedUtciC),
+		comfortPositionPct: calculateComfortPositionPct(perceivedUtciC),
+		nextTierHint: buildNextTierHint(
+			perceivedUtciC,
+			{
+				heavyJacket: heavyJacketTempC,
+				jacket: jacketTempC,
+				sweater: sweaterTempC,
+				shorts: shortsTempC
+			},
+			prefs.unitSystem
+		),
+		isRaining,
+		isWindy,
+		isHighUv
+	};
+}
+
+function getHourFromIso(iso: string): number {
+	const match = iso.match(/T(\d{2})/);
+	return match ? Number(match[1]) : 12;
+}
+
+/**
+ * Computes the full outfit recommendation across a weather forecast window,
+ * including chronological Morning / Afternoon / Evening transitions and advisories.
+ */
+export function getRecommendation(
+	weather: WeatherData,
+	prefs: RecommendationPreferences,
+	activityOverride?: ActivityProfile
+): Recommendation {
+	const hourly = weather.hourly;
+
+	if (!hourly || hourly.time.length === 0) {
+		const fallback = getPointRecommendation(
+			{
+				utci: weather.current.utci,
+				precipProb: weather.daily.precipProbMax,
+				windSpeed: weather.current.windSpeed,
+				uvIndex: weather.current.uvIndex
+			},
+			prefs,
+			activityOverride
+		);
+		return {
+			...fallback,
+			summary: `Wear ${fallback.tops} with ${fallback.bottoms.toLowerCase()}.`,
+			layeringAdvice: null,
+			phases: [],
+			advisories: []
+		};
+	}
+
+	const maxPrecip = Math.max(...hourly.precipProb, weather.daily.precipProbMax ?? 0);
+	const maxWind = Math.max(
+		...(hourly.windSpeed?.length ? hourly.windSpeed : [weather.current.windSpeed])
+	);
+	const maxUv = Math.max(...(hourly.uvIndex?.length ? hourly.uvIndex : [weather.current.uvIndex]));
+
+	const baseOutfit = getPointRecommendation(
+		{
+			utci: weather.current.utci,
+			precipProb: maxPrecip,
+			windSpeed: weather.current.windSpeed,
+			uvIndex: maxUv
+		},
+		prefs,
+		activityOverride
+	);
+
+	// Group available hours chronologically into natural day phases
+	const phaseBuckets: Array<{
+		label: string;
+		timeRange: string;
+		indices: number[];
+	}> = [
+		{ label: 'Morning', timeRange: '06:00–11:00', indices: [] },
+		{ label: 'Afternoon', timeRange: '12:00–17:00', indices: [] },
+		{ label: 'Evening', timeRange: '18:00–23:00', indices: [] }
+	];
+
+	hourly.time.forEach((t, idx) => {
+		const h = getHourFromIso(t);
+		if (h >= 5 && h <= 11) phaseBuckets[0].indices.push(idx);
+		else if (h >= 12 && h <= 17) phaseBuckets[1].indices.push(idx);
+		else if (h >= 18 && h <= 23) phaseBuckets[2].indices.push(idx);
+	});
+
+	const phases: DayPhaseOutfit[] = [];
+	for (const bucket of phaseBuckets) {
+		if (bucket.indices.length === 0) continue;
+		const avgUtci =
+			bucket.indices.reduce((sum, i) => sum + hourly.utci[i], 0) / bucket.indices.length;
+		const bucketPrecip = Math.max(...bucket.indices.map((i) => hourly.precipProb[i] ?? 0));
+		const bucketWind = Math.max(...bucket.indices.map((i) => hourly.windSpeed?.[i] ?? 0));
+		const phaseRec = getPointRecommendation(
+			{ utci: avgUtci, precipProb: bucketPrecip, windSpeed: bucketWind },
+			prefs,
+			activityOverride
+		);
+		phases.push({
+			label: bucket.label,
+			timeRange: bucket.timeRange,
+			utci: Math.round(avgUtci * 10) / 10,
+			precipProb: bucketPrecip,
+			tops: phaseRec.tops,
+			bottoms: phaseRec.bottoms
+		});
+	}
+
+	let layeringAdvice: string | null = null;
+	if (phases.length >= 2) {
+		const first = phases[0];
+		const warmest = phases.reduce((a, b) => (b.utci > a.utci ? b : a));
+		const coolest = phases.reduce((a, b) => (b.utci < a.utci ? b : a));
+		const swingC = Math.abs(
+			toCelsius(warmest.utci, prefs.unitSystem) - toCelsius(coolest.utci, prefs.unitSystem)
+		);
+
+		if (first.tops !== phases[phases.length - 1].tops || swingC >= 6) {
+			const unitSym = prefs.unitSystem === 'metric' ? '°C' : '°F';
+			layeringAdvice = `Feels ${Math.round(coolest.utci)}${unitSym} (${coolest.label.toLowerCase()}) to ${Math.round(warmest.utci)}${unitSym} (${warmest.label.toLowerCase()}) — layer so you can shed to ${warmest.tops.toLowerCase()}.`;
+		}
+	}
+
+	const advisories: string[] = [];
+	if (maxPrecip >= prefs.umbrellaProb) {
+		advisories.push(`Rain likely (${maxPrecip}% chance) — bring waterproof outer layer or umbrella.`);
+	}
+	if (windToKmh(maxWind, prefs.unitSystem) >= 24) {
+		const windUnit = prefs.unitSystem === 'metric' ? 'km/h' : 'mph';
+		advisories.push(
+			`Breezy conditions up to ${Math.round(maxWind)} ${windUnit} — a wind-resistant shell helps.`
+		);
+	}
+	if (maxUv >= 5 && maxPrecip < prefs.umbrellaProb) {
+		advisories.push(`Elevated UV index (${Math.round(maxUv)}) — sunglasses and sunscreen advised.`);
+	}
+
+	const summaryParts: string[] = [`${baseOutfit.tops} with ${baseOutfit.bottoms.toLowerCase()}.`];
+	if (layeringAdvice) {
+		summaryParts.push(layeringAdvice);
+	} else if (baseOutfit.accessories.length > 0) {
+		summaryParts.push(`Bring: ${baseOutfit.accessories.join(', ')}.`);
+	}
+
+	return {
+		...baseOutfit,
+		summary: summaryParts.join(' '),
+		layeringAdvice,
+		phases,
+		advisories
 	};
 }

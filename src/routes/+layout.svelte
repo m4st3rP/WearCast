@@ -4,13 +4,36 @@
 	import { page } from '$app/stores';
 	import { base } from '$app/paths';
 	import { onMount } from 'svelte';
-	import { requestNotificationPermission, scheduleDailyNotification } from '$lib/utils/notifications';
-	// Initialize theme on layout load so the store subscribes and handles logic
+	import { location } from '$lib/stores/location';
+	import {
+		initNotificationLifecycle,
+		requestNotificationPermission,
+		scheduleDailyNotification
+	} from '$lib/utils/notifications';
+	import Icons from '$lib/components/Icons.svelte';
+	import LocationSheet from '$lib/components/LocationSheet.svelte';
+	// Initialize theme subscription early
 	import '$lib/stores/theme';
 
 	let { children } = $props();
+	let locationSheetOpen = $state(false);
+
+	let pathname = $derived($page.url.pathname);
+
+	function isHome(path: string): boolean {
+		return path === `${base}/` || path === base || path === '/';
+	}
+
+	function isForecast(path: string): boolean {
+		return path.startsWith(`${base}/forecast`);
+	}
+
+	function isSettings(path: string): boolean {
+		return path.startsWith(`${base}/settings`);
+	}
 
 	onMount(async () => {
+		initNotificationLifecycle();
 		await requestNotificationPermission();
 		await scheduleDailyNotification();
 	});
@@ -18,21 +41,105 @@
 
 <svelte:head>
 	<link rel="icon" href={favicon} />
-	<title>WearCast</title>
+	<title>WearCast — Weather-Adaptive Outfit Planner</title>
 </svelte:head>
 
-<div class="min-h-screen bg-slate-50 dark:bg-slate-900 transition-colors duration-200 flex flex-col">
-	<nav class="bg-indigo-600 dark:bg-indigo-900 text-white shadow-md w-full">
-		<div class="max-w-md mx-auto px-6 py-4 flex justify-between items-center">
-			<a href="{base}/" class="text-xl font-bold tracking-wide">🌤️ WearCast</a>
-			<div class="space-x-4">
-				<a href="{base}/" class="hover:text-indigo-200 transition {$page.url.pathname === (base + '/') ? 'font-semibold underline' : ''}">Home</a>
-				<a href="{base}/settings" class="hover:text-indigo-200 transition {$page.url.pathname === `${base}/settings` ? 'font-semibold underline' : ''}">Settings</a>
+<div class="flex min-h-screen flex-col bg-[#F7F8FA] text-[#111827] transition-colors duration-200 dark:bg-[#0D1117] dark:text-[#F1F5F9]">
+	<!-- Top Navigation Bar: strict 3-zone contract on desktop, compact 52px bar on mobile -->
+	<header
+		class="sticky top-0 z-30 h-[52px] border-b border-slate-200/80 bg-white/90 backdrop-blur-md md:h-16 dark:border-slate-800/90 dark:bg-[#0D1117]/90"
+	>
+		<div class="mx-auto flex h-full max-w-6xl items-center justify-between gap-8 px-4 sm:px-6">
+			<!-- Zone 1: Single-line Brand Wordmark -->
+			<a
+				href="{base}/"
+				class="font-display shrink-0 text-lg font-bold tracking-tight whitespace-nowrap text-slate-900 dark:text-slate-50"
+			>
+				WearCast
+			</a>
+
+			<!-- Zone 2: Clean Typography Nav Links (Desktop) -->
+			<nav aria-label="Primary" class="hidden items-center gap-7 text-sm font-medium md:flex">
+				<a
+					href="{base}/"
+					class="shrink-0 py-1 whitespace-nowrap transition-colors {isHome(pathname)
+						? 'border-b-2 border-[#0F62FE] text-slate-950 dark:border-[#60A5FA] dark:text-white'
+						: 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'}"
+				>
+					Today
+				</a>
+				<a
+					href="{base}/forecast"
+					class="shrink-0 py-1 whitespace-nowrap transition-colors {isForecast(pathname)
+						? 'border-b-2 border-[#0F62FE] text-slate-950 dark:border-[#60A5FA] dark:text-white'
+						: 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'}"
+				>
+					7-Day Outlook
+				</a>
+				<a
+					href="{base}/settings"
+					class="shrink-0 py-1 whitespace-nowrap transition-colors {isSettings(pathname)
+						? 'border-b-2 border-[#0F62FE] text-slate-950 dark:border-[#60A5FA] dark:text-white'
+						: 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'}"
+				>
+					Settings
+				</a>
+			</nav>
+
+			<!-- Zone 3: Single Primary Action (Location Picker) -->
+			<div class="flex shrink-0 items-center">
+				<button
+					type="button"
+					onclick={() => (locationSheetOpen = true)}
+					aria-label="Change active city"
+					class="inline-flex min-h-[40px] max-w-[190px] items-center gap-2 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-slate-800 sm:text-sm dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
+				>
+					<Icons name="pin" size={15} class="shrink-0" />
+					<span class="truncate">{$location.name || 'Set City'}</span>
+				</button>
 			</div>
 		</div>
-	</nav>
-	
-	<main class="flex-grow flex flex-col items-center p-6">
+	</header>
+
+	<main class="mx-auto w-full max-w-6xl flex-1 px-4 pt-5 pb-24 sm:px-6 md:pt-8 md:pb-12">
 		{@render children()}
 	</main>
+
+	<!-- Mobile Thumb-Zone Bottom Tab Bar (56px height; 52 + 56 = 108px < 15% of 844px mobile viewport) -->
+	<nav
+		aria-label="Mobile Navigation"
+		class="fixed right-0 bottom-0 left-0 z-30 border-t border-slate-200/90 bg-white/95 backdrop-blur-md md:hidden dark:border-slate-800 dark:bg-[#0D1117]/95"
+	>
+		<div class="grid h-14 grid-cols-3 items-center">
+			<a
+				href="{base}/"
+				class="flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors {isHome(pathname)
+					? 'text-[#0F62FE] dark:text-[#60A5FA]'
+					: 'text-slate-500 dark:text-slate-400'}"
+			>
+				<Icons name="home" size={20} />
+				<span>Today</span>
+			</a>
+			<a
+				href="{base}/forecast"
+				class="flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors {isForecast(pathname)
+					? 'text-[#0F62FE] dark:text-[#60A5FA]'
+					: 'text-slate-500 dark:text-slate-400'}"
+			>
+				<Icons name="calendar" size={20} />
+				<span>Outlook</span>
+			</a>
+			<a
+				href="{base}/settings"
+				class="flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors {isSettings(pathname)
+					? 'text-[#0F62FE] dark:text-[#60A5FA]'
+					: 'text-slate-500 dark:text-slate-400'}"
+			>
+				<Icons name="sliders" size={20} />
+				<span>Settings</span>
+			</a>
+		</div>
+	</nav>
+
+	<LocationSheet bind:open={locationSheetOpen} />
 </div>
