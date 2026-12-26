@@ -4,12 +4,11 @@
 	import { page } from '$app/stores';
 	import { base } from '$app/paths';
 	import { onMount } from 'svelte';
+	import { Capacitor } from '@capacitor/core';
+	import { pwaInfo } from 'virtual:pwa-info';
 	import { location } from '$lib/stores/location';
-	import {
-		initNotificationLifecycle,
-		requestNotificationPermission,
-		scheduleDailyNotification
-	} from '$lib/utils/notifications';
+	import { initWeatherLifecycle } from '$lib/stores/weather';
+	import { initNotificationLifecycle } from '$lib/utils/notifications';
 	import Icons from '$lib/components/Icons.svelte';
 	import LocationSheet from '$lib/components/LocationSheet.svelte';
 	// Initialize theme subscription early
@@ -17,8 +16,10 @@
 
 	let { children } = $props();
 	let locationSheetOpen = $state(false);
+	let isOnline = $state(true);
 
 	let pathname = $derived($page.url.pathname);
+	let webManifestLink = $derived(pwaInfo ? pwaInfo.webManifest.linkTag : '');
 
 	function isHome(path: string): boolean {
 		return path === `${base}/` || path === base || path === '/';
@@ -32,15 +33,39 @@
 		return path.startsWith(`${base}/settings`);
 	}
 
-	onMount(async () => {
+	onMount(() => {
+		isOnline = navigator.onLine;
+		const onOnline = () => (isOnline = true);
+		const onOffline = () => (isOnline = false);
+		window.addEventListener('online', onOnline);
+		window.addEventListener('offline', onOffline);
+
+		// Explicit boot coordination: single weather fetch + passive notification sync
+		// (never prompts for notification permission on cold launch).
+		initWeatherLifecycle();
 		initNotificationLifecycle();
-		await requestNotificationPermission();
-		await scheduleDailyNotification();
+
+		// Register PWA service worker in web contexts only (not inside native Capacitor APK)
+		if (!Capacitor.isNativePlatform() && 'serviceWorker' in navigator) {
+			import('virtual:pwa-register')
+				.then(({ registerSW }) => {
+					registerSW({ immediate: true });
+				})
+				.catch(() => {
+					// Ignore SW registration failure in restricted iframe previews
+				});
+		}
+
+		return () => {
+			window.removeEventListener('online', onOnline);
+			window.removeEventListener('offline', onOffline);
+		};
 	});
 </script>
 
 <svelte:head>
 	<link rel="icon" href={favicon} />
+	{@html webManifestLink}
 	<title>WearCast — Weather-Adaptive Outfit Planner</title>
 </svelte:head>
 
@@ -101,11 +126,20 @@
 		</div>
 	</header>
 
+	{#if !isOnline}
+		<div
+			role="status"
+			class="border-b border-amber-300/70 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-200"
+		>
+			You are offline — showing saved forecasts where available.
+		</div>
+	{/if}
+
 	<main class="mx-auto w-full max-w-6xl flex-1 px-4 pt-5 pb-24 sm:px-6 md:pt-8 md:pb-12">
 		{@render children()}
 	</main>
 
-	<!-- Mobile Thumb-Zone Bottom Tab Bar (56px height; 52 + 56 = 108px < 15% of 844px mobile viewport) -->
+	<!-- Mobile Thumb-Zone Bottom Tab Bar -->
 	<nav
 		aria-label="Mobile Navigation"
 		class="fixed right-0 bottom-0 left-0 z-30 border-t border-slate-200/90 bg-white/95 backdrop-blur-md md:hidden dark:border-slate-800 dark:bg-[#0D1117]/95"

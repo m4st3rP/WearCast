@@ -1,10 +1,13 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import {
 		location,
 		requestLocation,
 		searchLocation,
 		setLocationManual,
 		clearSearchResults,
+		isSameCity,
+		mergeCityLists,
 		QUICK_CITIES
 	} from '$lib/stores/location';
 	import Icons from './Icons.svelte';
@@ -16,21 +19,72 @@
 	} = $props();
 
 	let searchQuery = $state('');
+	let dialogEl = $state<HTMLDivElement | null>(null);
+	let searchInputEl = $state<HTMLInputElement | null>(null);
+	let previousFocus: HTMLElement | null = null;
+
+	let displayedCities = $derived(mergeCityLists($location.savedCities, QUICK_CITIES, 6));
 
 	function closeSheet() {
 		open = false;
 		clearSearchResults();
 	}
 
+	function getFocusableElements(): HTMLElement[] {
+		if (!dialogEl) return [];
+		const nodes = dialogEl.querySelectorAll<HTMLElement>(
+			'button:not([disabled]), input:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+		);
+		return Array.from(nodes);
+	}
+
 	function handleKeydown(e: KeyboardEvent) {
-		if (open && e.key === 'Escape') {
+		if (!open) return;
+		if (e.key === 'Escape') {
+			e.preventDefault();
 			closeSheet();
+			return;
+		}
+		if (e.key === 'Tab') {
+			const focusables = getFocusableElements();
+			if (focusables.length === 0) return;
+			const first = focusables[0];
+			const last = focusables[focusables.length - 1];
+			if (e.shiftKey && document.activeElement === first) {
+				e.preventDefault();
+				last.focus();
+			} else if (!e.shiftKey && document.activeElement === last) {
+				e.preventDefault();
+				first.focus();
+			}
 		}
 	}
+
+	$effect(() => {
+		if (open) {
+			previousFocus = document.activeElement as HTMLElement | null;
+			const prevOverflow = document.body.style.overflow;
+			document.body.style.overflow = 'hidden';
+			tick().then(() => {
+				searchInputEl?.focus();
+			});
+			return () => {
+				document.body.style.overflow = prevOverflow;
+				previousFocus?.focus?.();
+			};
+		}
+	});
 
 	async function handleSubmit(e: SubmitEvent) {
 		e.preventDefault();
 		await searchLocation(searchQuery);
+	}
+
+	async function handleUseGps() {
+		const succeeded = await requestLocation();
+		if (succeeded) {
+			open = false;
+		}
 	}
 
 	function chooseCity(name: string, lat: number, lon: number, country: string) {
@@ -49,15 +103,17 @@
 		aria-modal="true"
 		aria-labelledby="location-sheet-title"
 	>
-		<!-- Backdrop dismiss button for keyboard/pointer accessibility -->
+		<!-- Backdrop dismiss button -->
 		<button
 			type="button"
 			aria-label="Close location picker"
+			tabindex="-1"
 			onclick={closeSheet}
 			class="fixed inset-0 cursor-default bg-transparent"
 		></button>
 
 		<div
+			bind:this={dialogEl}
 			class="relative z-10 w-full max-w-lg rounded-t-3xl border border-slate-200 bg-white p-6 shadow-xl sm:rounded-2xl dark:border-slate-800 dark:bg-[#151B23]"
 		>
 			<div class="mx-auto mb-4 h-1 w-10 rounded-full bg-slate-300 sm:hidden dark:bg-slate-700"></div>
@@ -89,6 +145,7 @@
 							<Icons name="search" size={16} />
 						</span>
 						<input
+							bind:this={searchInputEl}
 							id="city-search-input"
 							type="text"
 							bind:value={searchQuery}
@@ -98,7 +155,8 @@
 					</div>
 					<button
 						type="submit"
-						class="min-h-[44px] shrink-0 rounded-xl bg-[#0F62FE] px-4 py-2 text-sm font-medium whitespace-nowrap text-white transition-colors hover:bg-[#0043CE] dark:bg-[#2563EB] dark:hover:bg-[#3B82F6]"
+						disabled={$location.loading}
+						class="min-h-[44px] shrink-0 rounded-xl bg-[#0F62FE] px-4 py-2 text-sm font-medium whitespace-nowrap text-white transition-colors hover:bg-[#0043CE] disabled:opacity-60 dark:bg-[#2563EB] dark:hover:bg-[#3B82F6]"
 					>
 						Search
 					</button>
@@ -106,18 +164,18 @@
 
 				<button
 					type="button"
-					onclick={() => {
-						requestLocation();
-						open = false;
-					}}
-					class="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-800 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-200 dark:hover:bg-slate-800"
+					disabled={$location.loading}
+					onclick={handleUseGps}
+					class="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-800 transition-colors hover:border-slate-300 hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-200 dark:hover:bg-slate-800"
 				>
 					<Icons name="compass" size={17} />
-					<span>Use Current GPS Location</span>
+					<span>{$location.loading ? 'Locating...' : 'Use Current GPS Location'}</span>
 				</button>
 
 				{#if $location.loading}
-					<p class="text-sm text-slate-500 dark:text-slate-400">Searching cities...</p>
+					<p class="text-sm text-slate-500 dark:text-slate-400" role="status">
+						Searching location...
+					</p>
 				{:else if $location.error}
 					<p class="text-sm text-red-600 dark:text-red-400" role="alert">{$location.error}</p>
 				{/if}
@@ -154,19 +212,16 @@
 						Saved & Popular Cities
 					</p>
 					<div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
-						{#each [...$location.savedCities, ...QUICK_CITIES.filter((q) => !$location.savedCities.some((s) => s.name === q.name))].slice(0, 6) as city (`${city.name}-${city.lat}`)}
+						{#each displayedCities as city (`${city.name}-${city.lat}-${city.lon}`)}
 							<button
 								type="button"
 								onclick={() => chooseCity(city.name, city.lat, city.lon, city.country)}
-								class="flex min-h-[44px] flex-col items-start justify-center rounded-xl border px-3 py-2 text-left transition-colors {$location.name ===
-									city.name &&
-								$location.lat !== null &&
-								Math.abs($location.lat - city.lat) < 0.05
+								class="flex min-h-[44px] flex-col items-start justify-center rounded-xl border px-3 py-2 text-left transition-colors {isSameCity($location, city)
 									? 'border-[#0F62FE] bg-[#0F62FE]/8 text-[#0F62FE] dark:border-[#60A5FA] dark:bg-[#60A5FA]/10 dark:text-[#60A5FA]'
 									: 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50 dark:border-slate-800 dark:bg-[#0D1117] dark:text-slate-200 dark:hover:bg-slate-800'}"
 							>
-								<span class="truncate text-sm font-medium">{city.name}</span>
-								<span class="truncate text-xs text-slate-500 dark:text-slate-400">{city.country}</span>
+								<span class="w-full truncate text-sm font-medium">{city.name}</span>
+								<span class="w-full truncate text-xs text-slate-500 dark:text-slate-400">{city.country}</span>
 							</button>
 						{/each}
 					</div>

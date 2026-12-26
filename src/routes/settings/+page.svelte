@@ -1,20 +1,30 @@
 <script lang="ts">
 	import {
 		preferences,
-		toggleUnitSystem,
+		setUnitSystem,
 		resetPreferences,
 		updateThreshold,
-		type Preferences
+		THRESHOLD_BOUNDS_C,
+		type Preferences,
+		type ThresholdKey
 	} from '$lib/stores/preferences';
 	import { theme, type Theme } from '$lib/stores/theme';
 	import {
 		notificationStatus,
 		openAndroidBatterySettings,
+		openAndroidExactAlarmSettings,
+		requestNotificationPermission,
 		scheduleDailyNotification,
 		sendTestNotification
 	} from '$lib/utils/notifications';
+	import {
+		celsiusFromDisplayTemp,
+		displayTempFromCelsius,
+		formatTempDeltaFromCelsius
+	} from '$lib/utils/utci';
 	import type { ActivityProfile } from '$lib/utils/recommendation';
 	import Icons from '$lib/components/Icons.svelte';
+	import PWAInstallButton from '$lib/components/PWAInstallButton.svelte';
 
 	let testFeedback = $state<string | null>(null);
 	let confirmReset = $state(false);
@@ -37,11 +47,86 @@
 		return 'Feels cold easily';
 	});
 
+	let formattedSensitivity = $derived(
+		formatTempDeltaFromCelsius($preferences.sensitivity, $preferences.unitSystem, {
+			signed: true,
+			allowHalf: true
+		})
+	);
+
+	let minSensitivityLabel = $derived(
+		formatTempDeltaFromCelsius(-5, $preferences.unitSystem, { signed: true })
+	);
+
+	let maxSensitivityLabel = $derived(
+		formatTempDeltaFromCelsius(5, $preferences.unitSystem, { signed: true })
+	);
+
 	let previewQueue = $derived($notificationStatus.upcoming.slice(0, 5));
 
+	let permissionLabel = $derived.by(() => {
+		switch ($notificationStatus.permissionState) {
+			case 'granted':
+				return 'Granted';
+			case 'denied':
+				return 'Blocked in Settings';
+			case 'unsupported':
+				return 'Not Supported';
+			default:
+				return 'Not Yet Requested';
+		}
+	});
+
+	let exactAlarmLabel = $derived.by(() => {
+		if ($notificationStatus.platform !== 'android') return 'Android APK Only';
+		if ($notificationStatus.exactAlarmState === 'granted') return 'Granted';
+		if ($notificationStatus.exactAlarmState === 'denied') return 'Needs Permission';
+		return 'Checking...';
+	});
+
+	let batteryOptLabel = $derived.by(() => {
+		if ($notificationStatus.platform !== 'android') return 'Android APK Only';
+		if ($notificationStatus.ignoringBatteryOptimizations === true) return 'Unrestricted';
+		if ($notificationStatus.ignoringBatteryOptimizations === false) return 'Optimized (May Delay)';
+		return 'Unknown';
+	});
+
 	function updateUnit(target: Preferences['unitSystem']) {
-		if ($preferences.unitSystem !== target) {
-			toggleUnitSystem();
+		setUnitSystem(target);
+	}
+
+	function displayBound(key: ThresholdKey, bound: 'min' | 'max'): number {
+		return displayTempFromCelsius(THRESHOLD_BOUNDS_C[key][bound], $preferences.unitSystem);
+	}
+
+	function displayThreshold(key: ThresholdKey): number {
+		return displayTempFromCelsius($preferences[key], $preferences.unitSystem);
+	}
+
+	function handleThresholdInput(key: ThresholdKey, rawDisplayValue: number) {
+		const celsius = celsiusFromDisplayTemp(rawDisplayValue, $preferences.unitSystem);
+		updateThreshold(key, celsius);
+	}
+
+	async function handleToggleNotifications() {
+		const nextEnabled = !$preferences.notificationsEnabled;
+		$preferences.notificationsEnabled = nextEnabled;
+		if (nextEnabled) {
+			const perm = await requestNotificationPermission();
+			if (perm === 'denied') {
+				testFeedback =
+					'Notifications are blocked by your browser or OS settings. Queue preview remains available below.';
+			}
+		}
+	}
+
+	async function handleGrantPermission() {
+		const perm = await requestNotificationPermission();
+		if (perm === 'granted') {
+			await scheduleDailyNotification({ force: true });
+			testFeedback = 'Notification permission granted and schedule synced.';
+		} else {
+			testFeedback = 'Notification permission was not granted.';
 		}
 	}
 
@@ -53,14 +138,15 @@
 
 	async function handleReschedule() {
 		testFeedback = 'Refreshing 14-day schedule...';
-		await scheduleDailyNotification();
+		await scheduleDailyNotification({ force: true });
 		testFeedback = `Schedule synced (${$notificationStatus.scheduledCount} alerts queued).`;
 	}
 
 	function handleResetConfirm() {
 		resetPreferences();
 		confirmReset = false;
-		testFeedback = 'All clothing thresholds and sensitivity restored to defaults.';
+		testFeedback =
+			'All clothing thresholds and sensitivity restored to defaults (units and notifications kept).';
 	}
 
 	function formatQueueDate(date: Date): string {
@@ -174,6 +260,9 @@
 							{/each}
 						</div>
 					</div>
+
+					<!-- In-App PWA Install Prompt -->
+					<PWAInstallButton />
 				</div>
 			</section>
 
@@ -185,7 +274,7 @@
 							Daily Notifications
 						</h2>
 						<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-							14-day forecast queue plus Android background WorkManager sync.
+							14-day forecast queue plus Day 16+ Android background WorkManager sync.
 						</p>
 					</div>
 					<button
@@ -193,10 +282,7 @@
 						role="switch"
 						aria-checked={$preferences.notificationsEnabled}
 						aria-label="Enable daily outfit recommendation notifications"
-						onclick={() => {
-							$preferences.notificationsEnabled = !$preferences.notificationsEnabled;
-							scheduleDailyNotification();
-						}}
+						onclick={handleToggleNotifications}
 						class="relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors {$preferences.notificationsEnabled
 							? 'bg-[#0F62FE] dark:bg-[#3B82F6]'
 							: 'bg-slate-200 dark:bg-slate-700'}"
@@ -219,13 +305,22 @@
 								id="notif-time"
 								type="time"
 								bind:value={$preferences.notificationTime}
-								onchange={scheduleDailyNotification}
 								class="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-sm text-slate-900 tabular-nums focus:border-[#0F62FE] focus:outline-none dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-100 dark:focus:border-[#60A5FA]"
 							/>
 						</div>
 
-						<!-- Test & Sync Controls -->
+						<!-- Test, Permission & Sync Controls -->
 						<div class="flex flex-wrap gap-2">
+							{#if $notificationStatus.permissionState === 'prompt'}
+								<button
+									type="button"
+									onclick={handleGrantPermission}
+									class="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0F62FE] px-4 py-2 text-xs font-semibold whitespace-nowrap text-white transition-colors hover:bg-[#0043CE]"
+								>
+									<Icons name="bell" size={15} />
+									<span>Enable Alerts</span>
+								</button>
+							{/if}
 							<button
 								type="button"
 								onclick={handleTestNotification}
@@ -242,6 +337,15 @@
 								<Icons name="refresh" size={15} />
 								<span>Sync 14-Day Queue</span>
 							</button>
+							{#if $notificationStatus.platform === 'android' && $notificationStatus.exactAlarmState !== 'granted'}
+								<button
+									type="button"
+									onclick={openAndroidExactAlarmSettings}
+									class="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold whitespace-nowrap text-amber-950 transition-colors hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-200"
+								>
+									<span>Allow Exact Alarms</span>
+								</button>
+							{/if}
 							{#if $notificationStatus.platform === 'android'}
 								<button
 									type="button"
@@ -259,32 +363,44 @@
 							</p>
 						{/if}
 
-						<!-- Android Reliability Architecture Summary -->
+						<!-- Live Delivery Diagnostics -->
 						<div class="space-y-2 border-t border-slate-100 pt-4 text-xs dark:border-slate-800">
 							<p class="font-semibold text-slate-800 dark:text-slate-200">
-								Android Long-Term Delivery Safeguards
+								Delivery Status & Permissions
 							</p>
 							<ul class="space-y-1.5 text-slate-600 dark:text-slate-400">
 								<li class="flex justify-between gap-2">
-									<span>Forecast Alarm Horizon</span>
-									<span class="font-mono font-medium text-slate-900 tabular-nums dark:text-slate-200">
-										{$notificationStatus.scheduledCount} alerts queued (up to 14 days)
+									<span>Notification Permission</span>
+									<span class="font-medium text-slate-900 dark:text-slate-200">
+										{permissionLabel}
 									</span>
 								</li>
 								<li class="flex justify-between gap-2">
-									<span>Day 15+ Background Refresh</span>
+									<span>Forecast Alarm Horizon</span>
+									<span class="font-mono font-medium text-slate-900 tabular-nums dark:text-slate-200">
+										{$notificationStatus.scheduledCount} alerts queued
+									</span>
+								</li>
+								<li class="flex justify-between gap-2">
+									<span>Day 16+ Background Worker</span>
 									<span class="font-medium text-slate-900 dark:text-slate-200">
 										{$notificationStatus.platform === 'android'
 											? $notificationStatus.backgroundWorkerActive
-												? 'WorkManager Active'
-												: 'Syncs on Android APK'
-											: 'Enabled in Android APK'}
+												? 'WorkManager Scheduled'
+												: 'Not Scheduled'
+											: 'Android APK Only'}
 									</span>
 								</li>
 								<li class="flex justify-between gap-2">
-									<span>Reboot & Doze Permissions</span>
+									<span>Exact Alarm Access</span>
 									<span class="font-medium text-slate-900 dark:text-slate-200">
-										Boot Restore + Exact Alarm
+										{exactAlarmLabel}
+									</span>
+								</li>
+								<li class="flex justify-between gap-2">
+									<span>Battery Optimization</span>
+									<span class="font-medium text-slate-900 dark:text-slate-200">
+										{batteryOptLabel}
 									</span>
 								</li>
 							</ul>
@@ -325,7 +441,7 @@
 			</section>
 		</div>
 
-		<!-- RIGHT COLUMN: Thermal Sensitivity, UTCI Thresholds, CLO Values -->
+		<!-- RIGHT COLUMN: Thermal Sensitivity & UTCI Clothing Thresholds -->
 		<div class="space-y-6 lg:col-span-6">
 			<section class="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#151B23]">
 				<div class="flex items-start justify-between gap-3">
@@ -338,15 +454,15 @@
 						</p>
 					</div>
 					<span class="shrink-0 font-mono text-sm font-semibold text-[#0F62FE] tabular-nums dark:text-[#60A5FA]">
-						{$preferences.sensitivity > 0 ? '+' : ''}{$preferences.sensitivity}°C
+						{formattedSensitivity}
 					</span>
 				</div>
 
 				<div class="mt-4 space-y-2">
 					<label for="sensitivity" class="flex justify-between text-xs text-slate-500 dark:text-slate-400">
-						<span>Runs Warm (-5°C)</span>
+						<span>Runs Warm ({minSensitivityLabel})</span>
 						<span class="font-medium text-slate-700 dark:text-slate-200">{sensitivityLabel}</span>
-						<span>Feels Cold (+5°C)</span>
+						<span>Feels Cold ({maxSensitivityLabel})</span>
 					</label>
 					<input
 						id="sensitivity"
@@ -377,15 +493,16 @@
 							class="flex justify-between text-sm font-medium text-slate-800 dark:text-slate-200"
 						>
 							<span>Shorts Threshold</span>
-							<span class="font-mono tabular-nums">{$preferences.shortsTemp}{unitSym}</span>
+							<span class="font-mono tabular-nums">{displayThreshold('shortsTemp')}{unitSym}</span>
 						</label>
 						<input
 							id="shorts"
 							type="range"
-							min={$preferences.unitSystem === 'metric' ? 10 : 50}
-							max={$preferences.unitSystem === 'metric' ? 35 : 95}
+							min={displayBound('shortsTemp', 'min')}
+							max={displayBound('shortsTemp', 'max')}
 							step="1"
-							bind:value={$preferences.shortsTemp}
+							value={displayThreshold('shortsTemp')}
+							oninput={(e) => handleThresholdInput('shortsTemp', Number(e.currentTarget.value))}
 							class="w-full cursor-pointer"
 						/>
 					</div>
@@ -396,16 +513,16 @@
 							class="flex justify-between text-sm font-medium text-slate-800 dark:text-slate-200"
 						>
 							<span>Sweater / Hoodie Threshold</span>
-							<span class="font-mono tabular-nums">{$preferences.sweaterTemp}{unitSym}</span>
+							<span class="font-mono tabular-nums">{displayThreshold('sweaterTemp')}{unitSym}</span>
 						</label>
 						<input
 							id="sweater"
 							type="range"
-							min={$preferences.unitSystem === 'metric' ? 10 : 50}
-							max={$preferences.unitSystem === 'metric' ? 30 : 86}
+							min={displayBound('sweaterTemp', 'min')}
+							max={displayBound('sweaterTemp', 'max')}
 							step="1"
-							value={$preferences.sweaterTemp}
-							oninput={(e) => updateThreshold('sweaterTemp', Number(e.currentTarget.value))}
+							value={displayThreshold('sweaterTemp')}
+							oninput={(e) => handleThresholdInput('sweaterTemp', Number(e.currentTarget.value))}
 							class="w-full cursor-pointer"
 						/>
 					</div>
@@ -416,16 +533,16 @@
 							class="flex justify-between text-sm font-medium text-slate-800 dark:text-slate-200"
 						>
 							<span>Light Jacket Threshold</span>
-							<span class="font-mono tabular-nums">{$preferences.jacketTemp}{unitSym}</span>
+							<span class="font-mono tabular-nums">{displayThreshold('jacketTemp')}{unitSym}</span>
 						</label>
 						<input
 							id="jacket"
 							type="range"
-							min={$preferences.unitSystem === 'metric' ? 0 : 32}
-							max={$preferences.unitSystem === 'metric' ? 25 : 77}
+							min={displayBound('jacketTemp', 'min')}
+							max={displayBound('jacketTemp', 'max')}
 							step="1"
-							value={$preferences.jacketTemp}
-							oninput={(e) => updateThreshold('jacketTemp', Number(e.currentTarget.value))}
+							value={displayThreshold('jacketTemp')}
+							oninput={(e) => handleThresholdInput('jacketTemp', Number(e.currentTarget.value))}
 							class="w-full cursor-pointer"
 						/>
 					</div>
@@ -436,16 +553,16 @@
 							class="flex justify-between text-sm font-medium text-slate-800 dark:text-slate-200"
 						>
 							<span>Heavy Coat Threshold</span>
-							<span class="font-mono tabular-nums">{$preferences.heavyJacketTemp}{unitSym}</span>
+							<span class="font-mono tabular-nums">{displayThreshold('heavyJacketTemp')}{unitSym}</span>
 						</label>
 						<input
 							id="heavyJacket"
 							type="range"
-							min={$preferences.unitSystem === 'metric' ? -10 : 14}
-							max={$preferences.unitSystem === 'metric' ? 15 : 59}
+							min={displayBound('heavyJacketTemp', 'min')}
+							max={displayBound('heavyJacketTemp', 'max')}
 							step="1"
-							value={$preferences.heavyJacketTemp}
-							oninput={(e) => updateThreshold('heavyJacketTemp', Number(e.currentTarget.value))}
+							value={displayThreshold('heavyJacketTemp')}
+							oninput={(e) => handleThresholdInput('heavyJacketTemp', Number(e.currentTarget.value))}
 							class="w-full cursor-pointer"
 						/>
 					</div>
@@ -456,15 +573,16 @@
 							class="flex justify-between text-sm font-medium text-slate-800 dark:text-slate-200"
 						>
 							<span>Gloves & Beanie Threshold</span>
-							<span class="font-mono tabular-nums">{$preferences.accessoriesTemp}{unitSym}</span>
+							<span class="font-mono tabular-nums">{displayThreshold('accessoriesTemp')}{unitSym}</span>
 						</label>
 						<input
 							id="accessories"
 							type="range"
-							min={$preferences.unitSystem === 'metric' ? -20 : -4}
-							max={$preferences.unitSystem === 'metric' ? 10 : 50}
+							min={displayBound('accessoriesTemp', 'min')}
+							max={displayBound('accessoriesTemp', 'max')}
 							step="1"
-							bind:value={$preferences.accessoriesTemp}
+							value={displayThreshold('accessoriesTemp')}
+							oninput={(e) => handleThresholdInput('accessoriesTemp', Number(e.currentTarget.value))}
 							class="w-full cursor-pointer"
 						/>
 					</div>
@@ -505,7 +623,7 @@
 							<button
 								type="button"
 								onclick={() => (confirmReset = false)}
-								class="min-h-[40px] rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+								class="min-h-[40px] rounded-xl border border-slate-200 px-3.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
 							>
 								Cancel
 							</button>

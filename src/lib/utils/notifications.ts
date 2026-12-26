@@ -2,12 +2,13 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { browser } from '$app/environment';
 import { get, writable } from 'svelte/store';
-import { preferences } from '../stores/preferences';
+import { preferences, type Preferences } from '../stores/preferences';
 import { location } from '../stores/location';
-import { weather } from '../stores/weather';
+import { isWeatherFresh, weather } from '../stores/weather';
 import { fetchWeather } from './weather';
 import {
 	buildDailyNotificationSchedule,
+	getCoveredUntilDate,
 	type ScheduledOutfitNotification
 } from './schedule';
 
@@ -23,15 +24,16 @@ interface WearCastNativePlugin {
 		unitSystem: 'metric' | 'imperial';
 		sensitivity: number;
 		activityProfile: string;
-		shortsTemp: number;
-		sweaterTemp: number;
-		jacketTemp: number;
-		heavyJacketTemp: number;
-		accessoriesTemp: number;
+		shortsTemp: number; // Canonical °C
+		sweaterTemp: number; // Canonical °C
+		jacketTemp: number; // Canonical °C
+		heavyJacketTemp: number; // Canonical °C
+		accessoriesTemp: number; // Canonical °C
 		umbrellaProb: number;
 		coveredUntilDate?: string;
 	}): Promise<{ scheduled: boolean; nextRunHours?: number }>;
 	openBatteryOptimizationSettings(): Promise<{ opened: boolean }>;
+	openExactAlarmSettings(): Promise<{ opened: boolean }>;
 	getReliabilityStatus(): Promise<{
 		exactAlarmGranted: boolean;
 		ignoringBatteryOptimizations: boolean;
@@ -82,7 +84,9 @@ async function ensureAndroidChannel() {
 	}
 }
 
-export async function requestNotificationPermission(): Promise<'granted' | 'denied' | 'prompt' | 'unsupported'> {
+export async function requestNotificationPermission(): Promise<
+	'granted' | 'denied' | 'prompt' | 'unsupported'
+> {
 	if (!browser) return 'unsupported';
 
 	if (Capacitor.isNativePlatform()) {
@@ -143,7 +147,10 @@ export async function refreshAndroidDiagnostics() {
 		const perm = await LocalNotifications.checkPermissions();
 		let exactAlarmState: 'granted' | 'denied' | 'unknown' = 'unknown';
 
-		if (Capacitor.getPlatform() === 'android' && typeof LocalNotifications.checkExactNotificationSetting === 'function') {
+		if (
+			Capacitor.getPlatform() === 'android' &&
+			typeof LocalNotifications.checkExactNotificationSetting === 'function'
+		) {
 			try {
 				const exact = await LocalNotifications.checkExactNotificationSetting();
 				exactAlarmState = exact.exact_alarm === 'granted' ? 'granted' : 'denied';
@@ -159,7 +166,7 @@ export async function refreshAndroidDiagnostics() {
 				const nativeStatus = await WearCastNative.getReliabilityStatus();
 				workerScheduled = nativeStatus.workerScheduled;
 				ignoringBatteryOptimizations = nativeStatus.ignoringBatteryOptimizations;
-				if (nativeStatus.exactAlarmGranted) exactAlarmState = 'granted';
+				exactAlarmState = nativeStatus.exactAlarmGranted ? 'granted' : 'denied';
 			} catch {
 				// Native bridge only exists inside compiled Android APK
 			}
@@ -168,7 +175,8 @@ export async function refreshAndroidDiagnostics() {
 		notificationStatus.update((s) => ({
 			...s,
 			platform: Capacitor.getPlatform() as 'android' | 'ios',
-			permissionState: perm.display === 'granted' ? 'granted' : perm.display === 'denied' ? 'denied' : 'prompt',
+			permissionState:
+				perm.display === 'granted' ? 'granted' : perm.display === 'denied' ? 'denied' : 'prompt',
 			exactAlarmState,
 			backgroundWorkerActive: workerScheduled,
 			ignoringBatteryOptimizations
@@ -188,13 +196,53 @@ export async function openAndroidBatterySettings(): Promise<boolean> {
 	}
 }
 
-export async function scheduleDailyNotification() {
+export async function openAndroidExactAlarmSettings(): Promise<boolean> {
+	if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return false;
+	try {
+		const res = await WearCastNative.openExactAlarmSettings();
+		return Boolean(res.opened);
+	} catch {
+		return false;
+	}
+}
+
+function buildScheduleSignature(
+	prefs: Preferences,
+	lat: number | null,
+	lon: number | null,
+	name: string | null,
+	fetchedAt: string | null
+): string {
+	return JSON.stringify([
+		prefs.notificationsEnabled,
+		prefs.notificationTime,
+		prefs.unitSystem,
+		prefs.sensitivity,
+		prefs.activityProfile,
+		prefs.shortsTemp,
+		prefs.sweaterTemp,
+		prefs.jacketTemp,
+		prefs.heavyJacketTemp,
+		prefs.accessoriesTemp,
+		prefs.umbrellaProb,
+		lat !== null ? lat.toFixed(3) : null,
+		lon !== null ? lon.toFixed(3) : null,
+		name,
+		fetchedAt
+	]);
+}
+
+let lastScheduledSignature = '';
+
+export async function scheduleDailyNotification(options: { force?: boolean } = {}) {
 	if (!browser) return;
 
 	const prefs = get(preferences);
 	const loc = get(location);
+	const currentWeatherState = get(weather);
 
 	if (!prefs.notificationsEnabled || loc.lat === null || loc.lon === null) {
+		lastScheduledSignature = '';
 		if (Capacitor.isNativePlatform()) {
 			try {
 				const pending = await LocalNotifications.getPending();
@@ -233,13 +281,29 @@ export async function scheduleDailyNotification() {
 		return;
 	}
 
+	const sig = buildScheduleSignature(
+		prefs,
+		loc.lat,
+		loc.lon,
+		loc.name,
+		currentWeatherState.data?.fetchedAt ?? null
+	);
+	if (!options.force && sig === lastScheduledSignature) {
+		return;
+	}
+
 	try {
-		// Prefer already-loaded fresh weather for matching unit system, or fetch 14-day forecast
-		const currentWeather = get(weather).data;
-		const forecastData =
-			currentWeather && !currentWeather.isOfflineFallback && currentWeather.unitSystem === prefs.unitSystem
-				? currentWeather
-				: await fetchWeather(loc.lat, loc.lon, prefs.unitSystem);
+		// Reuse fresh weather already fetched by weather store to avoid duplicate HTTP requests
+		let forecastData = currentWeatherState.data;
+		if (!forecastData || (!isWeatherFresh(forecastData) && options.force)) {
+			// If weather store is already actively loading on startup, defer until weather store emits
+			if (currentWeatherState.loading && !options.force) {
+				return;
+			}
+			forecastData = await fetchWeather(loc.lat, loc.lon);
+		}
+
+		if (!forecastData) return;
 
 		const scheduleItems = buildDailyNotificationSchedule(
 			forecastData,
@@ -256,28 +320,45 @@ export async function scheduleDailyNotification() {
 				await LocalNotifications.cancel(pending);
 			}
 
+			const currentDiagnostics = get(notificationStatus);
+			const allowExact =
+				Capacitor.getPlatform() !== 'android' || currentDiagnostics.exactAlarmState === 'granted';
+
 			if (scheduleItems.length > 0) {
-				await LocalNotifications.schedule({
-					notifications: scheduleItems.map((item) => ({
-						id: item.id,
-						title: item.title,
-						body: item.body,
-						channelId: CHANNEL_ID,
-						schedule: {
-							at: item.scheduledAt,
-							allowWhileIdle: true
-						}
-					}))
-				});
+				try {
+					await LocalNotifications.schedule({
+						notifications: scheduleItems.map((item) => ({
+							id: item.id,
+							title: item.title,
+							body: item.body,
+							channelId: CHANNEL_ID,
+							schedule: {
+								at: item.scheduledAt,
+								allowWhileIdle: allowExact
+							}
+						}))
+					});
+				} catch {
+					// Fallback without allowWhileIdle if exact alarms are restricted on Android 14+
+					await LocalNotifications.schedule({
+						notifications: scheduleItems.map((item) => ({
+							id: item.id,
+							title: item.title,
+							body: item.body,
+							channelId: CHANNEL_ID,
+							schedule: {
+								at: item.scheduledAt,
+								allowWhileIdle: false
+							}
+						}))
+					});
+				}
 			}
 
-			// Keep Android WorkManager daily worker synced so fresh weather keeps pushing
-			// notifications indefinitely even if the user never opens the app for weeks.
+			// Sync Android background worker starting cleanly after the covered reminder date (Day 16+)
 			if (Capacitor.getPlatform() === 'android') {
 				try {
-					const forecastOnly = scheduleItems.filter((item) => !item.isRefreshReminder);
-					const coveredUntilDate =
-						forecastOnly.length > 0 ? forecastOnly[forecastOnly.length - 1].dateStr : '';
+					const coveredUntilDate = getCoveredUntilDate(scheduleItems);
 					const workerResult = await WearCastNative.syncBackgroundWorker({
 						enabled: true,
 						lat: loc.lat,
@@ -305,6 +386,14 @@ export async function scheduleDailyNotification() {
 			}
 		}
 
+		lastScheduledSignature = buildScheduleSignature(
+			prefs,
+			loc.lat,
+			loc.lon,
+			loc.name,
+			forecastData.fetchedAt
+		);
+
 		notificationStatus.update((s) => ({
 			...s,
 			scheduledCount: scheduleItems.length,
@@ -312,7 +401,6 @@ export async function scheduleDailyNotification() {
 			upcoming: scheduleItems
 		}));
 	} catch {
-		// Fallback to whatever weather data is in store so UI preview remains populated
 		const fallbackWeather = get(weather).data;
 		if (fallbackWeather) {
 			const scheduleItems = buildDailyNotificationSchedule(
@@ -338,7 +426,8 @@ export async function sendTestNotification(): Promise<{ sent: boolean; message: 
 	const nextItem = status.upcoming[0];
 	const title = nextItem?.title ?? 'WearCast Test Alert';
 	const body =
-		nextItem?.body ?? 'Sweater & Light Jacket with long pants. Your daily WearCast notifications are working.';
+		nextItem?.body ??
+		'Sweater & Light Jacket with long pants. Your daily WearCast notifications are working.';
 
 	if (Capacitor.isNativePlatform()) {
 		const perm = await requestNotificationPermission();
@@ -375,7 +464,8 @@ export async function sendTestNotification(): Promise<{ sent: boolean; message: 
 		}
 		return {
 			sent: false,
-			message: 'Browser notification permission was denied. You can still inspect the full 14-day queue below.'
+			message:
+				'Browser notification permission was denied. You can still inspect the full 14-day queue below.'
 		};
 	}
 
@@ -388,36 +478,37 @@ export async function sendTestNotification(): Promise<{ sent: boolean; message: 
 let lifecycleBound = false;
 
 /**
- * Keeps the 14-day notification queue topped up whenever the user returns to the app,
- * changes location, or adjusts clothing thresholds/notification time.
+ * Keeps the 14-day notification queue synced cleanly when fresh weather arrives,
+ * location changes, or notification/threshold preferences settle.
+ * Never prompts for permission on cold launch.
  */
 export function initNotificationLifecycle() {
 	if (!browser || lifecycleBound) return;
 	lifecycleBound = true;
 
 	let rescheduleTimer: ReturnType<typeof setTimeout> | null = null;
-	const debouncedReschedule = () => {
+	const debouncedReschedule = (delayMs = 600) => {
 		if (rescheduleTimer) clearTimeout(rescheduleTimer);
 		rescheduleTimer = setTimeout(() => {
 			scheduleDailyNotification();
-		}, 450);
+		}, delayMs);
 	};
 
 	document.addEventListener('visibilitychange', () => {
 		if (document.visibilityState === 'visible') {
 			refreshAndroidDiagnostics();
-			debouncedReschedule();
+			debouncedReschedule(400);
 		}
 	});
 
-	location.subscribe((loc) => {
-		if (loc.lat !== null && loc.lon !== null) {
-			debouncedReschedule();
+	weather.subscribe((w) => {
+		if (w.data && !w.loading) {
+			debouncedReschedule(200);
 		}
 	});
 
 	preferences.subscribe(() => {
-		debouncedReschedule();
+		debouncedReschedule(800);
 	});
 
 	refreshAndroidDiagnostics();

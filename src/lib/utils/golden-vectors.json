@@ -1,0 +1,86 @@
+{
+	"utciVectors": [
+		{
+			"name": "freezing_windy_night",
+			"tempC": -10,
+			"rh": 60,
+			"windKmh": 36,
+			"solar": 0,
+			"expectedMin": -27.5,
+			"expectedMax": -24.0
+		},
+		{
+			"name": "mild_calm_shade",
+			"tempC": 14,
+			"rh": 50,
+			"windKmh": 8,
+			"solar": 0,
+			"expectedMin": 10.5,
+			"expectedMax": 13.5
+		},
+		{
+			"name": "mild_sunny_midday",
+			"tempC": 14,
+			"rh": 50,
+			"windKmh": 8,
+			"solar": 650,
+			"expectedMin": 14.5,
+			"expectedMax": 18.0
+		},
+		{
+			"name": "hot_humid_sunny",
+			"tempC": 35,
+			"rh": 80,
+			"windKmh": 2,
+			"solar": 700,
+			"expectedMin": 43.0,
+			"expectedMax": 47.5
+		}
+	],
+	"outfitVectors": [
+		{
+			"name": "freezing_casual_dry",
+			"utciC": -3,
+			"precipProb": 10,
+			"windKmh": 15,
+			"uvIndex": 1,
+			"activity": "casual",
+			"sensitivity": 0,
+			"expectedTops": "Sweater & Heavy Winter Coat",
+			"expectedBottoms": "Insulated / Lined Pants"
+		},
+		{
+			"name": "cool_windy_casual",
+			"utciC": 11,
+			"precipProb": 10,
+			"windKmh": 30,
+			"uvIndex": 2,
+			"activity": "casual",
+			"sensitivity": 0,
+			"expectedTops": "Sweater & Windbreaker",
+			"expectedBottoms": "Long Pants"
+		},
+		{
+			"name": "cool_rainy_active",
+			"utciC": 7,
+			"precipProb": 75,
+			"windKmh": 14,
+			"uvIndex": 1,
+			"activity": "active",
+			"sensitivity": 0,
+			"expectedTops": "Long Sleeve & Rain Shell",
+			"expectedBottoms": "Long Pants"
+		},
+		{
+			"name": "warm_dry_sunny",
+			"utciC": 25,
+			"precipProb": 5,
+			"windKmh": 6,
+			"uvIndex": 7,
+			"activity": "casual",
+			"sensitivity": 0,
+			"expectedTops": "T-Shirt",
+			"expectedBottoms": "Shorts"
+		}
+	]
+}

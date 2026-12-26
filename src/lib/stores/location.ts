@@ -1,12 +1,8 @@
 import { writable } from 'svelte/store';
 import { browser } from '$app/environment';
+import { isSameCity, mergeCityLists, type SavedCity } from '../utils/city-match';
 
-export interface SavedCity {
-	name: string;
-	country: string;
-	lat: number;
-	lon: number;
-}
+export { isSameCity, mergeCityLists, type SavedCity };
 
 export interface LocationState {
 	lat: number | null;
@@ -28,6 +24,8 @@ export const QUICK_CITIES: SavedCity[] = [
 	{ name: 'Zurich', country: 'Switzerland', lat: 47.3769, lon: 8.5417 }
 ];
 
+const SEARCH_TIMEOUT_MS = 10_000;
+
 const defaultLocation: LocationState = {
 	lat: QUICK_CITIES[0].lat,
 	lon: QUICK_CITIES[0].lon,
@@ -46,7 +44,22 @@ function loadInitialLocation(): LocationState {
 		const raw = window.localStorage.getItem('wearcast-location');
 		if (!raw) return defaultLocation;
 		const parsed = JSON.parse(raw);
-		if (typeof parsed?.lat === 'number' && typeof parsed?.lon === 'number') {
+		if (
+			typeof parsed?.lat === 'number' &&
+			Number.isFinite(parsed.lat) &&
+			typeof parsed?.lon === 'number' &&
+			Number.isFinite(parsed.lon)
+		) {
+			const savedCities: SavedCity[] = Array.isArray(parsed.savedCities)
+				? parsed.savedCities.filter(
+						(c: unknown): c is SavedCity =>
+							typeof c === 'object' &&
+							c !== null &&
+							typeof (c as SavedCity).name === 'string' &&
+							typeof (c as SavedCity).lat === 'number' &&
+							typeof (c as SavedCity).lon === 'number'
+					)
+				: [];
 			return {
 				...defaultLocation,
 				lat: parsed.lat,
@@ -54,10 +67,7 @@ function loadInitialLocation(): LocationState {
 				name: parsed.name || 'Saved Location',
 				country: parsed.country || null,
 				isDefaultPreview: Boolean(parsed.isDefaultPreview),
-				savedCities:
-					Array.isArray(parsed.savedCities) && parsed.savedCities.length > 0
-						? parsed.savedCities
-						: defaultLocation.savedCities
+				savedCities: savedCities.length > 0 ? savedCities : defaultLocation.savedCities
 			};
 		}
 		return defaultLocation;
@@ -91,63 +101,107 @@ if (browser) {
 }
 
 function upsertSavedCity(existing: SavedCity[], city: SavedCity): SavedCity[] {
-	const filtered = existing.filter(
-		(c) => Math.abs(c.lat - city.lat) > 0.02 || Math.abs(c.lon - city.lon) > 0.02
-	);
+	const filtered = existing.filter((c) => !isSameCity(c, city, 0.02));
 	return [city, ...filtered].slice(0, 6);
 }
 
-export function requestLocation() {
+/**
+ * Requests browser/device GPS location and resolves to `true` on success or `false` on error,
+ * allowing dialogs to keep errors visible in place before closing.
+ */
+export function requestLocation(): Promise<boolean> {
 	if (!browser || !('geolocation' in navigator)) {
-		location.update((l) => ({ ...l, error: 'Geolocation is not supported on this device.' }));
-		return;
+		location.update((l) => ({
+			...l,
+			loading: false,
+			error: 'Geolocation is not supported on this device.'
+		}));
+		return Promise.resolve(false);
 	}
 
 	location.update((l) => ({ ...l, loading: true, error: null }));
 
-	navigator.geolocation.getCurrentPosition(
-		(position) => {
-			const lat = Math.round(position.coords.latitude * 1000) / 1000;
-			const lon = Math.round(position.coords.longitude * 1000) / 1000;
-			location.update((l) => ({
-				...l,
-				lat,
-				lon,
-				name: 'Current Location',
-				country: `${lat.toFixed(2)}, ${lon.toFixed(2)}`,
-				isDefaultPreview: false,
-				error: null,
-				loading: false,
-				searchResults: null
-			}));
-		},
-		(error) => {
-			location.update((l) => ({
-				...l,
-				loading: false,
-				error: error.message || 'Unable to read GPS location. Try searching for your city.'
-			}));
-		},
-		{ enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 }
-	);
+	return new Promise<boolean>((resolve) => {
+		navigator.geolocation.getCurrentPosition(
+			(position) => {
+				const lat = Math.round(position.coords.latitude * 1000) / 1000;
+				const lon = Math.round(position.coords.longitude * 1000) / 1000;
+				const gpsCity: SavedCity = {
+					name: 'Current Location',
+					country: `${lat.toFixed(2)}, ${lon.toFixed(2)}`,
+					lat,
+					lon
+				};
+				location.update((l) => ({
+					...l,
+					lat,
+					lon,
+					name: gpsCity.name,
+					country: gpsCity.country,
+					isDefaultPreview: false,
+					error: null,
+					loading: false,
+					searchResults: null,
+					savedCities: upsertSavedCity(l.savedCities, gpsCity)
+				}));
+				resolve(true);
+			},
+			(error) => {
+				location.update((l) => ({
+					...l,
+					loading: false,
+					error: error.message || 'Unable to read GPS location. Try searching for your city.'
+				}));
+				resolve(false);
+			},
+			{ enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 }
+		);
+	});
 }
+
+let activeSearchId = 0;
+let activeSearchController: AbortController | null = null;
 
 export async function searchLocation(query: string) {
 	const trimmed = query.trim();
 	if (!trimmed) {
-		location.update((l) => ({ ...l, error: 'Enter a city name to search.', searchResults: null }));
+		location.update((l) => ({
+			...l,
+			error: 'Enter a city name to search.',
+			searchResults: null,
+			loading: false
+		}));
 		return;
 	}
+
+	const searchId = ++activeSearchId;
+	if (activeSearchController) {
+		activeSearchController.abort();
+	}
+	const controller = new AbortController();
+	activeSearchController = controller;
+	const timeoutId = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+
 	location.update((l) => ({ ...l, loading: true, error: null }));
 	try {
 		const res = await fetch(
-			`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(trimmed)}&count=6&language=en&format=json`
+			`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(trimmed)}&count=6&language=en&format=json`,
+			{ signal: controller.signal }
 		);
+		if (searchId !== activeSearchId) return;
 		if (!res.ok) throw new Error('Geocoding unavailable');
 		const data = await res.json();
+		if (searchId !== activeSearchId) return;
+
 		if (data.results && data.results.length > 0) {
 			const results: SavedCity[] = data.results.map(
-				(r: { name: string; latitude: number; longitude: number; country?: string; admin1?: string }) => ({
+				(r: {
+					name: string;
+					latitude: number;
+					longitude: number;
+					country?: string;
+					admin1?: string;
+				}) => ({
 					name: r.name,
 					lat: r.latitude,
 					lon: r.longitude,
@@ -164,7 +218,7 @@ export async function searchLocation(query: string) {
 			}));
 		}
 	} catch {
-		// Offline fallback against built-in quick cities
+		if (searchId !== activeSearchId) return;
 		const localMatches = QUICK_CITIES.filter(
 			(c) =>
 				c.name.toLowerCase().includes(trimmed.toLowerCase()) ||
@@ -184,6 +238,11 @@ export async function searchLocation(query: string) {
 				loading: false,
 				searchResults: null
 			}));
+		}
+	} finally {
+		clearTimeout(timeoutId);
+		if (activeSearchController === controller) {
+			activeSearchController = null;
 		}
 	}
 }

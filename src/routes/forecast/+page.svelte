@@ -1,10 +1,15 @@
 <script lang="ts">
 	import { location } from '$lib/stores/location';
-	import { weather, updateWeather } from '$lib/stores/weather';
+	import { weather, updateWeather, loadSeasonalOfflineEstimate } from '$lib/stores/weather';
 	import { preferences } from '$lib/stores/preferences';
-	import { buildDayWeatherSlice } from '$lib/utils/schedule';
+	import { buildDayWeatherSlice, diffCalendarDays, parseNotificationTime } from '$lib/utils/schedule';
 	import { getRecommendation, type ActivityProfile } from '$lib/utils/recommendation';
-	import { getWeatherCodeInfo } from '$lib/utils/utci';
+	import {
+		displayTempFromCelsius,
+		formatTempFromCelsius,
+		formatWindFromKmh,
+		getWeatherCodeInfo
+	} from '$lib/utils/utci';
 	import Icons from '$lib/components/Icons.svelte';
 
 	let expandedDate = $state<string | null>(null);
@@ -16,19 +21,25 @@
 	];
 
 	let unitSym = $derived($preferences.unitSystem === 'metric' ? '°C' : '°F');
-	let windUnit = $derived($preferences.unitSystem === 'metric' ? 'km/h' : 'mph');
 
 	let forecastRows = $derived.by(() => {
 		if (!$weather.data) return [];
-		const days = $weather.data.dailyDays.slice(0, 7);
-		return days.map((day, index) => {
-			const slice = buildDayWeatherSlice($weather.data!, day.date, 7);
-			const rec = slice ? getRecommendation(slice, $preferences) : null;
+		const targetHour = parseNotificationTime($preferences.notificationTime).hours;
+		const cityToday = $weather.data.currentDate;
+		// Filter out days strictly before the city's current date (e.g. from older cache)
+		const upcomingDays = $weather.data.dailyDays
+			.filter((d) => !cityToday || diffCalendarDays(cityToday, d.date) >= 0)
+			.slice(0, 7);
+
+		return upcomingDays.map((day) => {
+			const slice = buildDayWeatherSlice($weather.data!, day.date, targetHour);
+			const rec = slice ? getRecommendation(slice, $preferences, undefined, 'day') : null;
 			const dateObj = new Date(`${day.date}T12:00:00`);
+			const dayDiff = cityToday ? diffCalendarDays(cityToday, day.date) : 0;
 			const dayLabel =
-				index === 0
+				dayDiff === 0
 					? 'Today'
-					: index === 1
+					: dayDiff === 1
 						? 'Tomorrow'
 						: dateObj.toLocaleDateString('en-US', { weekday: 'long' });
 			const shortDate = dateObj.toLocaleDateString('en-US', {
@@ -52,6 +63,10 @@
 
 	function setActivity(profile: ActivityProfile) {
 		preferences.update((p) => ({ ...p, activityProfile: profile }));
+	}
+
+	function displayNum(celsius: number): number {
+		return displayTempFromCelsius(celsius, $preferences.unitSystem);
 	}
 </script>
 
@@ -93,7 +108,7 @@
 
 			<button
 				type="button"
-				onclick={updateWeather}
+				onclick={() => updateWeather({ force: true })}
 				aria-label="Refresh 7-day forecast"
 				class="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-950 dark:border-slate-800 dark:bg-[#151B23] dark:text-slate-300 dark:hover:bg-slate-800"
 			>
@@ -105,6 +120,29 @@
 	{#if $weather.loading && forecastRows.length === 0}
 		<div class="rounded-2xl border border-slate-200/90 bg-white p-8 text-center dark:border-slate-800 dark:bg-[#151B23]">
 			<p class="text-sm text-slate-500 dark:text-slate-400">Loading 7-day outfit forecast...</p>
+		</div>
+	{:else if forecastRows.length === 0 && $weather.error}
+		<div class="rounded-2xl border border-slate-200/90 bg-white p-8 text-center dark:border-slate-800 dark:bg-[#151B23]">
+			<p class="text-sm font-medium text-slate-700 dark:text-slate-200">
+				No cached 7-day forecast for {$location.name || 'this city'}.
+			</p>
+			<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{$weather.error}</p>
+			<div class="mt-4 flex justify-center gap-3">
+				<button
+					type="button"
+					onclick={() => updateWeather({ force: true })}
+					class="min-h-[40px] rounded-xl bg-[#0F62FE] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0043CE]"
+				>
+					Retry Live Weather
+				</button>
+				<button
+					type="button"
+					onclick={loadSeasonalOfflineEstimate}
+					class="min-h-[40px] rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+				>
+					Preview Seasonal Estimate
+				</button>
+			</div>
 		</div>
 	{:else if forecastRows.length > 0}
 		<div class="divide-y divide-slate-200/80 overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs dark:divide-slate-800 dark:border-slate-800 dark:bg-[#151B23]">
@@ -131,7 +169,7 @@
 							</div>
 						</div>
 
-						<!-- Outfit Recommendation -->
+						<!-- Outfit Recommendation (daytime representative UTCI) -->
 						<div class="sm:col-span-5">
 							{#if row.rec}
 								<div class="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -151,10 +189,10 @@
 						<div class="flex items-center justify-between gap-4 sm:col-span-4 sm:justify-end">
 							<div class="text-left sm:text-right">
 								<div class="font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-									{Math.round(row.day.tempMin)}° / {Math.round(row.day.tempMax)}{unitSym}
+									{displayNum(row.day.tempMin)}° / {displayNum(row.day.tempMax)}{unitSym}
 								</div>
 								<div class="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
-									UTCI {Math.round(row.day.utciMin)}–{Math.round(row.day.utciMax)}° · {row.day.precipProbMax}% rain
+									UTCI {displayNum(row.day.utciMin)}–{displayNum(row.day.utciMax)}° · {row.day.precipProbMax}% rain
 								</div>
 							</div>
 							<span
@@ -168,7 +206,7 @@
 					{#if expandedDate === row.day.date && row.rec}
 						<div class="border-t border-slate-100 bg-slate-50/70 px-5 py-4 sm:px-6 dark:border-slate-800/80 dark:bg-[#0D1117]/70">
 							<div class="grid grid-cols-1 gap-4 md:grid-cols-3">
-								{#each row.rec.phases as phase (phase.label)}
+								{#each row.rec.phases as phase (`${phase.dateStr}-${phase.label}`)}
 									<div class="rounded-xl border border-slate-200/70 bg-white p-3.5 dark:border-slate-800 dark:bg-[#151B23]">
 										<div class="flex items-center justify-between text-xs">
 											<span class="font-semibold text-slate-800 dark:text-slate-200">{phase.label}</span>
@@ -180,7 +218,7 @@
 											{phase.tops}
 										</p>
 										<p class="mt-0.5 font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
-											UTCI {Math.round(phase.utci)}{unitSym} · {phase.bottoms} · {phase.precipProb}% rain
+											Feels {formatTempFromCelsius(phase.perceivedUtci, $preferences.unitSystem)} · {phase.bottoms} · {phase.precipProb}% rain
 										</p>
 									</div>
 								{/each}
@@ -188,7 +226,7 @@
 							<div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
 								<span>Footwear: <strong>{row.rec.footwear}</strong></span>
 								<span class="font-mono tabular-nums">
-									Max Wind {Math.round(row.day.windMax)} {windUnit} · Peak UV {row.day.uvMax.toFixed(1)}
+									Max Wind {formatWindFromKmh(row.day.windMax, $preferences.unitSystem)} · Peak UV {row.day.uvMax.toFixed(1)}
 								</span>
 							</div>
 						</div>

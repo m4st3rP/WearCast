@@ -3,9 +3,11 @@
 		location,
 		requestLocation,
 		setLocationManual,
+		isSameCity,
+		mergeCityLists,
 		QUICK_CITIES
 	} from '$lib/stores/location';
-	import { weather, updateWeather } from '$lib/stores/weather';
+	import { weather, updateWeather, loadSeasonalOfflineEstimate } from '$lib/stores/weather';
 	import { preferences, nudgeSensitivity } from '$lib/stores/preferences';
 	import { findCurrentHourIndex } from '$lib/utils/weather';
 	import {
@@ -13,7 +15,13 @@
 		getRecommendation,
 		type ActivityProfile
 	} from '$lib/utils/recommendation';
-	import { getWeatherCodeInfo } from '$lib/utils/utci';
+	import {
+		displayTempFromCelsius,
+		formatTempDeltaFromCelsius,
+		formatTempFromCelsius,
+		formatWindFromKmh,
+		getWeatherCodeInfo
+	} from '$lib/utils/utci';
 	import Icons from '$lib/components/Icons.svelte';
 
 	let selectedHourOffset = $state<number | null>(null);
@@ -24,9 +32,6 @@
 		{ id: 'commute', label: 'Commute', hint: 'Brisk walk or bike' },
 		{ id: 'active', label: 'Active', hint: 'Run or workout' }
 	];
-
-	let unitSym = $derived($preferences.unitSystem === 'metric' ? '°C' : '°F');
-	let windUnit = $derived($preferences.unitSystem === 'metric' ? 'km/h' : 'mph');
 
 	let currentHourIdx = $derived.by(() => {
 		if (!$weather.data) return 0;
@@ -48,7 +53,7 @@
 					utci: h.utci[idx],
 					precipProb: h.precipProb[idx],
 					windSpeed: h.windSpeed[idx],
-					uvIndex: h.uvIndex[idx]
+					uvIndex: h.isDay[idx] ? h.uvIndex[idx] : 0
 				},
 				$preferences
 			);
@@ -60,6 +65,7 @@
 				timeStr,
 				temp: h.temp[idx],
 				utci: h.utci[idx],
+				humidity: h.humidity[idx],
 				precipProb: h.precipProb[idx],
 				windSpeed: h.windSpeed[idx],
 				uvIndex: h.uvIndex[idx],
@@ -93,7 +99,7 @@
 			}
 		};
 
-		return getRecommendation(windowWeather, $preferences);
+		return getRecommendation(windowWeather, $preferences, undefined, 'current');
 	});
 
 	let inspectedHour = $derived.by(() => {
@@ -111,40 +117,81 @@
 		return getWeatherCodeInfo($weather.data.current.weatherCode, $weather.data.current.isDay);
 	});
 
-	let quickSwitchCities = $derived.by(() => {
-		const combined = [
-			...$location.savedCities,
-			...QUICK_CITIES.filter((q) => !$location.savedCities.some((s) => s.name === q.name))
-		];
-		return combined.slice(0, 5);
+	// Unified conditions readout: stays synchronized whether viewing Now or an inspected future hour
+	let displayedConditions = $derived.by(() => {
+		if (!$weather.data) return null;
+		if (inspectedHour) {
+			return {
+				label: `${inspectedHour.label} · ${inspectedHour.conditionLabel}`,
+				shortLabel: inspectedHour.conditionLabel,
+				icon: inspectedHour.icon,
+				tempC: inspectedHour.temp,
+				utciC: inspectedHour.utci,
+				windKmh: inspectedHour.windSpeed,
+				precipProb: inspectedHour.precipProb,
+				humidity: inspectedHour.humidity,
+				uvIndex: inspectedHour.uvIndex
+			};
+		}
+		return {
+			label: `${currentCondition?.label || 'Current Conditions'} · ${$location.name}`,
+			shortLabel: currentCondition?.label || 'Current',
+			icon: currentCondition?.icon ?? ('partly-cloudy' as const),
+			tempC: $weather.data.current.temp,
+			utciC: $weather.data.current.utci,
+			windKmh: $weather.data.current.windSpeed,
+			precipProb: upcomingHours[0]?.precipProb ?? $weather.data.daily.precipProbMax,
+			humidity: $weather.data.current.humidity,
+			uvIndex: $weather.data.current.uvIndex
+		};
+	});
+
+	let quickSwitchCities = $derived(mergeCityLists($location.savedCities, QUICK_CITIES, 5));
+
+	let formattedSensitivity = $derived(
+		formatTempDeltaFromCelsius($preferences.sensitivity, $preferences.unitSystem, {
+			signed: true,
+			allowHalf: true
+		})
+	);
+
+	let cacheAgeLabel = $derived.by(() => {
+		if (!$weather.data?.fetchedAt) return '';
+		const diffMins = Math.max(1, Math.round((Date.now() - Date.parse($weather.data.fetchedAt)) / 60000));
+		if (diffMins < 60) return `${diffMins}m ago`;
+		const hours = Math.round(diffMins / 60);
+		return `${hours}h ago`;
 	});
 
 	function setActivity(profile: ActivityProfile) {
 		preferences.update((p) => ({ ...p, activityProfile: profile }));
 	}
 
-	function handleFeedback(delta: number, label: string) {
-		if (delta !== 0) {
-			nudgeSensitivity(delta);
+	function handleFeedback(deltaC: number, label: string) {
+		if (deltaC !== 0) {
+			nudgeSensitivity(deltaC);
 		}
-		const updated = $preferences.sensitivity;
-		const sign = updated > 0 ? '+' : '';
+		const updatedText = formatTempDeltaFromCelsius(
+			$preferences.sensitivity,
+			$preferences.unitSystem,
+			{ signed: true, allowHalf: true }
+		);
 		feedbackNote =
-			delta === 0
-				? `Saved — comfort calibration stays at ${sign}${updated}°C.`
-				: `Noted (${label}) — sensitivity calibrated to ${sign}${updated}°C.`;
+			deltaC === 0
+				? `Saved — comfort calibration stays at ${updatedText}.`
+				: `Noted (${label}) — sensitivity calibrated to ${updatedText}.`;
 	}
 
-	function formatTemp(val: number): string {
-		return `${Math.round(val)}${unitSym}`;
+	function formatTemp(celsius: number): string {
+		return formatTempFromCelsius(celsius, $preferences.unitSystem);
+	}
+
+	function displayNum(celsius: number): number {
+		return displayTempFromCelsius(celsius, $preferences.unitSystem);
 	}
 
 	function isHourSelected(offset: number): boolean {
 		return selectedHourOffset === offset || (selectedHourOffset === null && offset === 0);
-	}
-
-	function isCityActive(name: string, lat: number): boolean {
-		return $location.name === name && $location.lat !== null && Math.abs($location.lat - lat) < 0.05;
 	}
 </script>
 
@@ -153,16 +200,31 @@
 </svelte:head>
 
 <div class="space-y-6">
-	{#if $weather.data?.isOfflineFallback}
+	{#if $weather.data?.isStaleCache}
 		<div
 			class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300/70 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
 		>
 			<p>
-				Showing offline estimated weather{$weather.error ? ` (${$weather.error})` : ''}. Outfit recommendations still reflect your thresholds.
+				Offline — showing cached forecast from {cacheAgeLabel}{$weather.error ? ` (${$weather.error})` : ''}.
 			</p>
 			<button
 				type="button"
-				onclick={updateWeather}
+				onclick={() => updateWeather({ force: true })}
+				class="min-h-[40px] shrink-0 rounded-lg border border-amber-400/70 bg-white px-3 py-1.5 text-xs font-semibold text-amber-950 transition-colors hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-900/50 dark:text-amber-100 dark:hover:bg-amber-900"
+			>
+				Retry Live Weather
+			</button>
+		</div>
+	{:else if $weather.data?.isOfflineFallback}
+		<div
+			class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300/70 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+		>
+			<p>
+				Showing seasonal offline estimate (not live weather). Outfit tiers still reflect your personal thresholds.
+			</p>
+			<button
+				type="button"
+				onclick={() => updateWeather({ force: true })}
 				class="min-h-[40px] shrink-0 rounded-lg border border-amber-400/70 bg-white px-3 py-1.5 text-xs font-semibold text-amber-950 transition-colors hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-900/50 dark:text-amber-100 dark:hover:bg-amber-900"
 			>
 				Retry Live Weather
@@ -178,7 +240,35 @@
 				Loading forecast and thermal model for {$location.name || 'your location'}...
 			</p>
 		</div>
-	{:else if $weather.data && activeOutfit && dayRecommendation}
+	{:else if !$weather.data && $weather.error}
+		<section
+			aria-label="Offline Weather State"
+			class="rounded-2xl border border-slate-200/90 bg-white p-8 text-center shadow-xs dark:border-slate-800 dark:bg-[#151B23]"
+		>
+			<h1 class="font-display text-xl font-bold text-slate-900 dark:text-slate-100">
+				No Cached Forecast for {$location.name || 'This City'}
+			</h1>
+			<p class="mx-auto mt-2 max-w-md text-sm text-slate-600 dark:text-slate-300">
+				{$weather.error}
+			</p>
+			<div class="mt-5 flex flex-wrap items-center justify-center gap-3">
+				<button
+					type="button"
+					onclick={() => updateWeather({ force: true })}
+					class="min-h-[44px] rounded-xl bg-[#0F62FE] px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#0043CE]"
+				>
+					Retry Live Weather
+				</button>
+				<button
+					type="button"
+					onclick={loadSeasonalOfflineEstimate}
+					class="min-h-[44px] rounded-xl border border-slate-200 bg-white px-5 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-200 dark:hover:bg-slate-800"
+				>
+					Preview Seasonal Estimate
+				</button>
+			</div>
+		</section>
+	{:else if $weather.data && activeOutfit && dayRecommendation && displayedConditions}
 		<div class="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
 			<!-- LEFT PRIMARY COLUMN: Outfit Verdict + 16-Hour Timeline -->
 			<div class="space-y-6 lg:col-span-7">
@@ -214,23 +304,21 @@
 						{/if}
 					</div>
 
-					<!-- Compact Mobile Weather Readout Strip (visible above the fold on < lg) -->
+					<!-- Compact Mobile Weather Readout Strip (synchronized with inspected hour) -->
 					<div class="mt-4 flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-3.5 py-2.5 lg:hidden dark:bg-[#0D1117]">
 						<div class="flex items-center gap-2.5">
-							{#if currentCondition}
-								<span class="text-slate-700 dark:text-slate-200">
-									<Icons name={currentCondition.icon} size={18} />
-								</span>
-							{/if}
+							<span class="text-slate-700 dark:text-slate-200">
+								<Icons name={displayedConditions.icon} size={18} />
+							</span>
 							<span class="font-display text-xl font-bold text-slate-950 tabular-nums dark:text-white">
-								{Math.round($weather.data.current.temp)}°
+								{displayNum(displayedConditions.tempC)}°
 							</span>
 							<span class="text-xs text-slate-500 dark:text-slate-400">
-								{currentCondition?.label}
+								{displayedConditions.shortLabel}
 							</span>
 						</div>
 						<div class="font-mono text-xs text-slate-600 tabular-nums dark:text-slate-300">
-							H {Math.round($weather.data.daily.tempMax)}° · L {Math.round($weather.data.daily.tempMin)}° · {$weather.data.daily.precipProbMax}% rain
+							H {displayNum($weather.data.daily.tempMax)}° · L {displayNum($weather.data.daily.tempMin)}° · {displayedConditions.precipProb}% rain
 						</div>
 					</div>
 
@@ -257,12 +345,12 @@
 						</div>
 
 						<p class="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
-							Felt UTCI {formatTemp(inspectedHour ? inspectedHour.utci : $weather.data.current.utci)} ·
+							Felt UTCI {formatTemp(displayedConditions.utciC)} ·
 							{activeOutfit.thermalBand.shortLabel}
 						</p>
 					</div>
 
-					<!-- 4-Part Structured Outfit Breakdown (hairline dividers, zero nested cards) -->
+					<!-- 4-Part Structured Outfit Breakdown -->
 					<div
 						class="mt-6 grid grid-cols-1 divide-y divide-slate-200/80 border-y border-slate-200/80 sm:grid-cols-2 sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800"
 					>
@@ -271,12 +359,12 @@
 								<Icons name={activeOutfit.topIcon} size={19} />
 							</span>
 							<div class="min-w-0">
-								<p class="text-xs font-medium text-slate-500 dark:text-slate-400">Tops & Outer Layer</p>
+								<p class="text-xs font-medium text-slate-500 dark:text-slate-400">Base & Outer Layer</p>
 								<p class="mt-0.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-									{activeOutfit.tops}
+									{activeOutfit.baseLayer}
 								</p>
 								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-									{activeOutfit.outerLayer}
+									Outer: {activeOutfit.outerLayer}
 								</p>
 							</div>
 						</div>
@@ -291,7 +379,7 @@
 									{activeOutfit.bottoms}
 								</p>
 								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-									Shorts threshold: {$preferences.shortsTemp}{unitSym}
+									Shorts threshold: {formatTemp($preferences.shortsTemp)}
 								</p>
 							</div>
 						</div>
@@ -321,15 +409,15 @@
 						</div>
 					</div>
 
-					<!-- Chronological Layering Phases (when viewing full day) -->
+					<!-- Chronological Layering Phases (when viewing live window) -->
 					{#if !inspectedHour && dayRecommendation.phases.length > 0}
 						<div class="mt-5 space-y-3">
 							<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-								{#each dayRecommendation.phases as phase (phase.label)}
+								{#each dayRecommendation.phases as phase (`${phase.dateStr}-${phase.label}`)}
 									<div class="rounded-xl bg-slate-50 px-3.5 py-3 dark:bg-[#0D1117]">
 										<div class="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
 											<span class="font-semibold text-slate-800 dark:text-slate-200">{phase.label}</span>
-											<span class="font-mono tabular-nums">{formatTemp(phase.utci)}</span>
+											<span class="font-mono tabular-nums">{formatTemp(phase.perceivedUtci)}</span>
 										</div>
 										<p class="mt-1 text-xs font-medium text-slate-700 dark:text-slate-300">
 											{phase.tops}
@@ -346,7 +434,7 @@
 						</div>
 					{/if}
 
-					<!-- Advisories (explicit text, never hue-only) -->
+					<!-- Advisories -->
 					{#if !inspectedHour && dayRecommendation.advisories.length > 0}
 						<ul class="mt-4 space-y-1.5 border-t border-slate-200/80 pt-4 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300">
 							{#each dayRecommendation.advisories as advisory (advisory)}
@@ -370,7 +458,7 @@
 								{#if feedbackNote}
 									{feedbackNote}
 								{:else}
-									Quick-tune your thermal sensitivity ({$preferences.sensitivity > 0 ? '+' : ''}{$preferences.sensitivity}°C)
+									Quick-tune your thermal sensitivity ({formattedSensitivity})
 								{/if}
 							</p>
 						</div>
@@ -411,7 +499,7 @@
 								Next 16 Hours
 							</h2>
 							<p class="text-xs text-slate-500 dark:text-slate-400">
-								Select any hour to inspect its exact outfit and felt temperature.
+								Select any hour to inspect its exact outfit and weather conditions.
 							</p>
 						</div>
 						<span class="font-mono text-xs text-slate-400 tabular-nums">UTCI</span>
@@ -435,7 +523,7 @@
 									<Icons name={hour.icon} size={20} />
 								</span>
 								<span class="font-mono text-sm font-semibold tabular-nums">
-									{Math.round(hour.utci)}°
+									{displayNum(hour.utci)}°
 								</span>
 								<span class="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
 									{hour.precipProb}% rain
@@ -449,9 +537,9 @@
 				</section>
 			</div>
 
-			<!-- RIGHT SECONDARY COLUMN: Live Weather + CLO Insulation Meter + Quick Cities -->
+			<!-- RIGHT SECONDARY COLUMN: Weather Conditions + UTCI Comfort Band + Quick Cities -->
 			<div class="space-y-6 lg:col-span-5">
-				<!-- Atmospheric Conditions & UTCI Readout -->
+				<!-- Atmospheric Conditions & UTCI Readout (synchronized with inspected hour) -->
 				<section
 					aria-label="Current Weather Conditions"
 					class="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#151B23]"
@@ -459,32 +547,30 @@
 					<div class="flex items-start justify-between gap-4">
 						<div>
 							<p class="text-xs font-medium text-slate-500 dark:text-slate-400">
-								{currentCondition?.label || 'Current Conditions'} · {$location.name}
+								{displayedConditions.label}
 							</p>
 							<div class="mt-2 flex items-baseline gap-3">
 								<span class="font-display text-5xl font-bold tracking-tight text-slate-950 tabular-nums dark:text-white">
-									{Math.round($weather.data.current.temp)}°
+									{displayNum(displayedConditions.tempC)}°
 								</span>
 								<div class="text-sm text-slate-600 dark:text-slate-300">
 									<div class="font-semibold text-[#0F62FE] tabular-nums dark:text-[#60A5FA]">
-										UTCI {formatTemp($weather.data.current.utci)}
+										UTCI {formatTemp(displayedConditions.utciC)}
 									</div>
 									<div class="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
-										H {Math.round($weather.data.daily.tempMax)}° · L {Math.round($weather.data.daily.tempMin)}°
+										H {displayNum($weather.data.daily.tempMax)}° · L {displayNum($weather.data.daily.tempMin)}°
 									</div>
 								</div>
 							</div>
 						</div>
 
 						<div class="flex items-center gap-2">
-							{#if currentCondition}
-								<span class="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-800 dark:bg-[#0D1117] dark:text-slate-100">
-									<Icons name={currentCondition.icon} size={26} />
-								</span>
-							{/if}
+							<span class="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-800 dark:bg-[#0D1117] dark:text-slate-100">
+								<Icons name={displayedConditions.icon} size={26} />
+							</span>
 							<button
 								type="button"
-								onclick={updateWeather}
+								onclick={() => updateWeather({ force: true })}
 								aria-label="Refresh weather data"
 								class="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-slate-200 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-950 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
 							>
@@ -501,7 +587,7 @@
 								<span>Wind</span>
 							</dt>
 							<dd class="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-								{Math.round($weather.data.current.windSpeed)} {windUnit}
+								{formatWindFromKmh(displayedConditions.windKmh, $preferences.unitSystem)}
 							</dd>
 						</div>
 
@@ -511,7 +597,7 @@
 								<span>Rain Chance</span>
 							</dt>
 							<dd class="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-								{$weather.data.daily.precipProbMax}%
+								{displayedConditions.precipProb}%
 							</dd>
 						</div>
 
@@ -521,7 +607,7 @@
 								<span>Humidity</span>
 							</dt>
 							<dd class="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-								{$weather.data.current.humidity}%
+								{displayedConditions.humidity}%
 							</dd>
 						</div>
 
@@ -531,7 +617,7 @@
 								<span>UV Index</span>
 							</dt>
 							<dd class="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-								{$weather.data.current.uvIndex.toFixed(1)}
+								{displayedConditions.uvIndex.toFixed(1)}
 							</dd>
 						</div>
 					</dl>
@@ -594,7 +680,7 @@
 						</h2>
 						<button
 							type="button"
-							onclick={requestLocation}
+							onclick={() => requestLocation()}
 							class="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
 						>
 							<Icons name="compass" size={14} />
@@ -607,7 +693,7 @@
 					{/if}
 
 					<div class="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
-						{#each quickSwitchCities as city (`${city.name}-${city.lat}`)}
+						{#each quickSwitchCities as city (`${city.name}-${city.lat}-${city.lon}`)}
 							<button
 								type="button"
 								onclick={() => {
@@ -618,7 +704,7 @@
 							>
 								<div class="min-w-0">
 									<div
-										class="truncate text-sm font-medium {isCityActive(city.name, city.lat)
+										class="truncate text-sm font-medium {isSameCity($location, city)
 											? 'text-[#0F62FE] dark:text-[#60A5FA]'
 											: 'text-slate-900 dark:text-slate-100'}"
 									>
@@ -628,8 +714,8 @@
 										{city.country}
 									</div>
 								</div>
-								<span class="shrink-0 text-xs font-medium {isCityActive(city.name, city.lat) ? 'text-[#0F62FE] dark:text-[#60A5FA]' : 'text-slate-400'}">
-									{isCityActive(city.name, city.lat) ? 'Active' : 'Switch'}
+								<span class="shrink-0 text-xs font-medium {isSameCity($location, city) ? 'text-[#0F62FE] dark:text-[#60A5FA]' : 'text-slate-400'}">
+									{isSameCity($location, city) ? 'Active' : 'Switch'}
 								</span>
 							</button>
 						{/each}

@@ -9,9 +9,9 @@ import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
 import androidx.work.Constraints;
-import androidx.work.ExistingPeriodicWorkPolicy;
+import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
-import androidx.work.PeriodicWorkRequest;
+import androidx.work.OneTimeWorkRequest;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
 import com.getcapacitor.JSObject;
@@ -19,8 +19,11 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.text.SimpleDateFormat;
 import java.util.Calendar;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 @CapacitorPlugin(name = "WearCastNative")
@@ -51,8 +54,8 @@ public class WearCastNativePlugin extends Plugin {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         prefs.edit()
             .putBoolean("enabled", enabled)
-            .putString("lat", String.valueOf(lat))
-            .putString("lon", String.valueOf(lon))
+            .putString("lat", String.format(Locale.US, "%.4f", lat))
+            .putString("lon", String.format(Locale.US, "%.4f", lon))
             .putString("locationName", locationName)
             .putString("notificationTime", notificationTime)
             .putString("unitSystem", unitSystem)
@@ -76,32 +79,11 @@ public class WearCastNativePlugin extends Plugin {
             return;
         }
 
-        long initialDelayMs = computeInitialDelayMs(notificationTime);
-
-        Constraints constraints = new Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
-            .build();
-
-        PeriodicWorkRequest request = new PeriodicWorkRequest.Builder(
-            DailyWeatherWorker.class,
-            24,
-            TimeUnit.HOURS,
-            30,
-            TimeUnit.MINUTES
-        )
-            .setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
-            .setConstraints(constraints)
-            .build();
-
-        workManager.enqueueUniquePeriodicWork(
-            UNIQUE_WORK_NAME,
-            ExistingPeriodicWorkPolicy.UPDATE,
-            request
-        );
+        long initialDelayMs = scheduleNextWorkerRun(context, notificationTime, coveredUntilDate);
 
         JSObject result = new JSObject();
         result.put("scheduled", true);
-        result.put("nextRunHours", Math.round(initialDelayMs / 3600000.0 * 10.0) / 10.0);
+        result.put("nextRunHours", Math.round((initialDelayMs / 3600000.0) * 10.0) / 10.0);
         call.resolve(result);
     }
 
@@ -124,9 +106,12 @@ public class WearCastNativePlugin extends Plugin {
         try {
             List<WorkInfo> infos = WorkManager.getInstance(context)
                 .getWorkInfosForUniqueWork(UNIQUE_WORK_NAME)
-                .get();
+                .get(3, TimeUnit.SECONDS);
             for (WorkInfo info : infos) {
-                if (info.getState() == WorkInfo.State.ENQUEUED || info.getState() == WorkInfo.State.RUNNING) {
+                if (
+                    info.getState() == WorkInfo.State.ENQUEUED ||
+                    info.getState() == WorkInfo.State.RUNNING
+                ) {
                     workerScheduled = true;
                     break;
                 }
@@ -154,15 +139,7 @@ public class WearCastNativePlugin extends Plugin {
                 opened = true;
             }
         } catch (Exception e) {
-            try {
-                Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-                fallback.setData(Uri.parse("package:" + context.getPackageName()));
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                context.startActivity(fallback);
-                opened = true;
-            } catch (Exception ignored) {
-                opened = false;
-            }
+            opened = openAppDetailsFallback(context);
         }
 
         JSObject result = new JSObject();
@@ -170,7 +147,80 @@ public class WearCastNativePlugin extends Plugin {
         call.resolve(result);
     }
 
-    private long computeInitialDelayMs(String notificationTime) {
+    @PluginMethod
+    public void openExactAlarmSettings(PluginCall call) {
+        Context context = getContext();
+        boolean opened = false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Intent intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                intent.setData(Uri.parse("package:" + context.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(intent);
+                opened = true;
+            } else {
+                opened = true;
+            }
+        } catch (Exception e) {
+            opened = openAppDetailsFallback(context);
+        }
+
+        JSObject result = new JSObject();
+        result.put("opened", opened);
+        call.resolve(result);
+    }
+
+    private boolean openAppDetailsFallback(Context context) {
+        try {
+            Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            fallback.setData(Uri.parse("package:" + context.getPackageName()));
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(fallback);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static int parseNotificationHour(String notificationTime) {
+        try {
+            String[] parts = notificationTime.split(":");
+            return Math.max(0, Math.min(23, Integer.parseInt(parts[0])));
+        } catch (Exception ignored) {
+            return 7;
+        }
+    }
+
+    /**
+     * Schedules a single OneTimeWorkRequest for the exact morning of the first uncovered
+     * calendar day (coveredUntilDate + 1 day), avoiding 14 days of wasted wakeups and
+     * eliminating PeriodicWorkRequest clock drift across DST and Doze mode.
+     */
+    public static long scheduleNextWorkerRun(
+        Context context,
+        String notificationTime,
+        String coveredUntilDate
+    ) {
+        long delayMs = computeNextUncoveredDelayMs(notificationTime, coveredUntilDate);
+
+        Constraints constraints = new Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build();
+
+        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(DailyWeatherWorker.class)
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+            .setConstraints(constraints)
+            .build();
+
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            UNIQUE_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            request
+        );
+        return delayMs;
+    }
+
+    private static long computeNextUncoveredDelayMs(String notificationTime, String coveredUntilDate) {
         int hour = 7;
         int minute = 0;
         try {
@@ -188,7 +238,27 @@ public class WearCastNativePlugin extends Plugin {
         target.set(Calendar.SECOND, 0);
         target.set(Calendar.MILLISECOND, 0);
 
-        // Schedule the background worker starting at the next morning occurrence
+        if (coveredUntilDate != null && !coveredUntilDate.isEmpty()) {
+            try {
+                SimpleDateFormat isoDay = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                Date parsed = isoDay.parse(coveredUntilDate);
+                if (parsed != null) {
+                    Calendar afterCovered = Calendar.getInstance();
+                    afterCovered.setTime(parsed);
+                    afterCovered.add(Calendar.DAY_OF_YEAR, 1);
+                    afterCovered.set(Calendar.HOUR_OF_DAY, hour);
+                    afterCovered.set(Calendar.MINUTE, minute);
+                    afterCovered.set(Calendar.SECOND, 0);
+                    afterCovered.set(Calendar.MILLISECOND, 0);
+                    if (afterCovered.after(now)) {
+                        target = afterCovered;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fall back to next morning occurrence
+            }
+        }
+
         if (!target.after(now)) {
             target.add(Calendar.DAY_OF_YEAR, 1);
         }
