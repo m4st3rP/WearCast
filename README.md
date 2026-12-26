@@ -51,3 +51,12 @@ To open the Android project in Android Studio:
 ```sh
 bunx cap open android
 ```
+
+## Automatic Releases (GitHub Actions)
+
+`.github/workflows/release.yml` automatically builds a release Android APK (with SHA-256 checksum) and publishes a GitHub Release whenever:
+- A new commit is pushed to `main` (auto-incrementing the patch version from the latest `v*` tag, or using `package.json`'s `version` when bumped higher),
+- A version tag matching `v*` is pushed (e.g. `git tag v1.0.0 && git push origin v1.0.0`), or
+- **Actions → Release Android APK** is triggered manually (`workflow_dispatch`).
+
+To sign release APKs with a persistent production key, set `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` under **Settings → Secrets and variables → Actions**. If omitted, the workflow falls back to signing the release APK with a temporary debug key.

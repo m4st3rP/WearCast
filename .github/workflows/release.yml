@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.0 or v1.0.0). Leave empty to use package.json version."
+        description: "Release version (e.g. 1.0.0 or v1.0.0). Leave empty to auto-increment from latest tag."
         required: false
         type: string
         default: ""
@@ -61,30 +61,83 @@ jobs:
           const runNumber = parseInt(process.env.RUN_NUMBER || '1', 10) || 1;
 
           const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-          const pkgVersion = String(pkg.version || '0.0.1').trim();
+          const pkgVersion = String(pkg.version || '0.0.1').trim().replace(/^v/, '');
+
+          const parseSemver = (v) => {
+            const m = String(v).replace(/^v/, '').match(/^(\d+)\.(\d+)(?:\.(\d+))?$/);
+            if (!m) return null;
+            return [parseInt(m[1], 10), parseInt(m[2], 10), m[3] ? parseInt(m[3], 10) : 0];
+          };
+
+          const compareSemver = (a, b) => {
+            for (let i = 0; i < 3; i++) {
+              if (a[i] !== b[i]) return a[i] - b[i];
+            }
+            return 0;
+          };
+
+          const tagExists = (t) => {
+            try {
+              execFileSync('git', ['rev-parse', '-q', '--verify', `refs/tags/${t}`], { stdio: 'ignore' });
+              return true;
+            } catch {
+              return false;
+            }
+          };
+
+          const computeNextVersion = () => {
+            const rawTags = execFileSync('git', ['tag', '-l', 'v*'], { encoding: 'utf8' })
+              .split(/\r?\n/)
+              .map((t) => t.trim())
+              .filter(Boolean);
+
+            let highest = null;
+            for (const t of rawTags) {
+              const parsed = parseSemver(t);
+              if (parsed && (!highest || compareSemver(parsed, highest) > 0)) {
+                highest = parsed;
+              }
+            }
+
+            const pkgParsed = parseSemver(pkgVersion) || [0, 0, 1];
+            let next;
+            if (!highest) {
+              next = [...pkgParsed];
+            } else if (compareSemver(pkgParsed, highest) > 0) {
+              next = [...pkgParsed];
+            } else {
+              next = [highest[0], highest[1], highest[2] + 1];
+            }
+
+            while (tagExists(`v${next[0]}.${next[1]}.${next[2]}`)) {
+              next[2] += 1;
+            }
+            return `${next[0]}.${next[1]}.${next[2]}`;
+          };
 
           let rawVersion = '';
           let shouldRelease = false;
 
           if (eventName === 'workflow_dispatch') {
-            rawVersion = inputVersion || pkgVersion;
+            rawVersion = inputVersion || computeNextVersion();
             shouldRelease = true;
           } else if (eventName === 'push' && refType === 'tag') {
             rawVersion = refName;
             shouldRelease = true;
           } else if (eventName === 'push' && refType === 'branch') {
-            rawVersion = pkgVersion;
-            const candidateTag = rawVersion.startsWith('v') ? rawVersion : `v${rawVersion}`;
-            let tagExists = false;
-            try {
-              execFileSync('git', ['rev-parse', '-q', '--verify', `refs/tags/${candidateTag}`], {
-                stdio: 'ignore'
-              });
-              tagExists = true;
-            } catch {
-              tagExists = false;
+            const headTags = execFileSync('git', ['tag', '--points-at', 'HEAD', 'v*'], { encoding: 'utf8' })
+              .split(/\r?\n/)
+              .map((t) => t.trim())
+              .filter(Boolean);
+
+            if (headTags.length > 0) {
+              console.log(`HEAD is already tagged with ${headTags.join(', ')}; skipping duplicate branch release.`);
+              rawVersion = headTags[0];
+              shouldRelease = false;
+            } else {
+              rawVersion = computeNextVersion();
+              shouldRelease = true;
             }
-            shouldRelease = !tagExists;
           }
 
           const versionName = rawVersion.replace(/^v/, '');
@@ -129,24 +182,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 11
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
 
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-          cache: "pnpm"
-
-      - name: Install dependencies
-        run: |
-          pnpm config set minimum-release-age 0
-          pnpm install
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
 
       - name: Build SvelteKit App (Android)
-        run: pnpm run build
+        run: bun run build
         env:
           BASE_PATH: ""
 
@@ -196,7 +239,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          pnpm exec cap sync android
+          bunx cap sync android
           cd android
           chmod +x gradlew
           if [ "$SIGNING_MODE" = "release" ]; then
