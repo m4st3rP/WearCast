@@ -1,0 +1,307 @@
+name: Release Android APK
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0 or v1.0.0). Leave empty to use package.json version."
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark this GitHub Release as a pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-tags: true
+
+      - name: Determine release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+
+          const eventName = process.env.EVENT_NAME;
+          const refType = process.env.REF_TYPE;
+          const refName = process.env.REF_NAME || '';
+          const inputVersion = (process.env.INPUT_VERSION || '').trim();
+          const inputPrerelease = process.env.INPUT_PRERELEASE === 'true';
+          const runNumber = parseInt(process.env.RUN_NUMBER || '1', 10) || 1;
+
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const pkgVersion = String(pkg.version || '0.0.1').trim();
+
+          let rawVersion = '';
+          let shouldRelease = false;
+
+          if (eventName === 'workflow_dispatch') {
+            rawVersion = inputVersion || pkgVersion;
+            shouldRelease = true;
+          } else if (eventName === 'push' && refType === 'tag') {
+            rawVersion = refName;
+            shouldRelease = true;
+          } else if (eventName === 'push' && refType === 'branch') {
+            rawVersion = pkgVersion;
+            const candidateTag = rawVersion.startsWith('v') ? rawVersion : `v${rawVersion}`;
+            let tagExists = false;
+            try {
+              execFileSync('git', ['rev-parse', '-q', '--verify', `refs/tags/${candidateTag}`], {
+                stdio: 'ignore'
+              });
+              tagExists = true;
+            } catch {
+              tagExists = false;
+            }
+            shouldRelease = !tagExists;
+          }
+
+          const versionName = rawVersion.replace(/^v/, '');
+          const tag = `v${versionName}`;
+
+          if (shouldRelease && !/^v[0-9A-Za-z._-]+$/.test(tag)) {
+            console.error(`Invalid release tag derived: "${tag}"`);
+            process.exit(1);
+          }
+
+          let versionCode = runNumber;
+          const semverMatch = versionName.match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
+          if (semverMatch) {
+            const major = parseInt(semverMatch[1], 10);
+            const minor = parseInt(semverMatch[2], 10);
+            const patch = semverMatch[3] ? parseInt(semverMatch[3], 10) : 0;
+            const computed = major * 1000000 + minor * 1000 + patch;
+            if (computed > 0 && computed <= 2100000000) {
+              versionCode = computed;
+            }
+          }
+
+          const isPrerelease = inputPrerelease || versionName.includes('-');
+
+          const out = [
+            `should_release=${shouldRelease}`,
+            `tag=${tag}`,
+            `version_name=${versionName}`,
+            `version_code=${versionCode}`,
+            `is_prerelease=${isPrerelease}`
+          ].join('\n') + '\n';
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+          console.log(out.trim());
+          EOF
+
+  release-android:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: |
+          pnpm config set minimum-release-age 0
+          pnpm install
+
+      - name: Build SvelteKit App (Android)
+        run: pnpm run build
+        env:
+          BASE_PATH: ""
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'gradle'
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Configure Android signing
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but one or more of ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD is missing."
+              exit 1
+            fi
+            KEYSTORE_PATH="$RUNNER_TEMP/wearcast-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Release signing secrets are not configured. Building release APK signed with a temporary debug key."
+            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Android Release APK
+        env:
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          pnpm exec cap sync android
+          cd android
+          chmod +x gradlew
+          if [ "$SIGNING_MODE" = "release" ]; then
+            ./gradlew assembleRelease \
+              -PversionCode="$VERSION_CODE" \
+              -PversionName="$VERSION_NAME"
+          else
+            ./gradlew assembleRelease \
+              -PversionCode="$VERSION_CODE" \
+              -PversionName="$VERSION_NAME" \
+              -PsignWithDebugKey=true
+          fi
+
+      - name: Package APK and checksum
+        id: package
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::Expected release APK not found at $SRC_APK"
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          mkdir -p release-assets
+          if [ "$SIGNING_MODE" = "release" ]; then
+            APK_NAME="WearCast-${TAG}-release.apk"
+          else
+            APK_NAME="WearCast-${TAG}-release-debugsigned.apk"
+          fi
+
+          cp "$SRC_APK" "release-assets/$APK_NAME"
+          (cd release-assets && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
+          SHA256="$(cut -d' ' -f1 "release-assets/${APK_NAME}.sha256")"
+
+          {
+            echo "apk_name=$APK_NAME"
+            echo "apk_path=release-assets/$APK_NAME"
+            echo "sha_path=release-assets/${APK_NAME}.sha256"
+            echo "sha256=$SHA256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: wearcast-release-${{ needs.prepare.outputs.tag }}
+          path: |
+            ${{ steps.package.outputs.apk_path }}
+            ${{ steps.package.outputs.sha_path }}
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          APK_NAME: ${{ steps.package.outputs.apk_name }}
+          APK_PATH: ${{ steps.package.outputs.apk_path }}
+          SHA_PATH: ${{ steps.package.outputs.sha_path }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+          REF_TYPE: ${{ github.ref_type }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" "$SHA_PATH" --clobber
+          else
+            NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+            {
+              echo "### Android Release APK"
+              echo ""
+              echo "- **Version:** \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)"
+              echo "- **File:** \`${APK_NAME}\`"
+              echo "- **SHA-256:** \`${SHA256}\`"
+              if [ "$SIGNING_MODE" != "release" ]; then
+                echo ""
+                echo "> **Note:** This release APK was signed with a temporary debug key because repository signing secrets (\`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, \`ANDROID_KEY_PASSWORD\`) are not yet configured. Add those secrets in GitHub Settings to sign future releases with a persistent release key."
+              fi
+              echo ""
+            } > "$NOTES_FILE"
+
+            NOTES="$(cat "$NOTES_FILE")"
+            ARGS=(
+              "$TAG"
+              "$APK_PATH"
+              "$SHA_PATH"
+              --title "WearCast ${TAG}"
+              --notes "$NOTES"
+              --generate-notes
+            )
+
+            if [ "$REF_TYPE" != "tag" ]; then
+              ARGS+=(--target "$TARGET_SHA")
+            fi
+
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+
+            gh release create "${ARGS[@]}"
+          fi
+
+      - name: Clean up keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/wearcast-release.keystore"

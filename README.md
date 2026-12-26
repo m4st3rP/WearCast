@@ -51,6 +51,32 @@ pnpm exec cap open android
 
 In Android Studio, let Gradle sync complete, and click the **Run** button to launch the APK in your emulator or physical device.
 
+## Automatic Releases (GitHub Actions)
+
+The `.github/workflows/release.yml` workflow automatically compiles a release Android APK (with SHA-256 checksum) and publishes a GitHub Release whenever:
+- You push a version tag matching `v*` (e.g. `git tag v1.0.0 && git push origin v1.0.0`),
+- You bump `"version"` in `package.json` on `main` to a version whose `v<version>` tag does not yet exist, or
+- You manually trigger **Actions → Release Android APK** (`workflow_dispatch`).
+
+### Production APK Signing (Recommended)
+
+To sign release APKs with a persistent key (required for in-place upgrades on Android), generate a keystore locally and add four repository secrets under **Settings → Secrets and variables → Actions**:
+
+```bash
+keytool -genkeypair -v -keystore wearcast-release.keystore \
+  -alias wearcast -keyalg RSA -keysize 2048 -validity 10000
+base64 -w 0 wearcast-release.keystore
+```
+
+| Secret | Description |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded contents of `wearcast-release.keystore` |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Key alias (e.g. `wearcast`) |
+| `ANDROID_KEY_PASSWORD` | Key password |
+
+If these secrets are not configured yet, the workflow still builds a release APK signed with a temporary debug key (`WearCast-<tag>-release-debugsigned.apk`) so it can be installed for testing immediately.
+
 ## Building
 
 To create a production version of your app:

@@ -3,12 +3,22 @@ apply plugin: 'com.android.application'
 android {
     namespace = "com.wearcast.app"
     compileSdk = rootProject.ext.compileSdkVersion
+
+    def resolvedVersionCode = project.hasProperty('versionCode')
+            ? project.property('versionCode').toString().toInteger()
+            : 1
+    def resolvedVersionName = project.hasProperty('versionName')
+            ? project.property('versionName').toString()
+            : "1.0"
+    def releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH") ?: project.findProperty("ANDROID_KEYSTORE_PATH")
+    def hasReleaseSigning = releaseKeystorePath != null && !releaseKeystorePath.toString().trim().isEmpty()
+
     defaultConfig {
         applicationId "com.wearcast.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -16,8 +26,23 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(releaseKeystorePath)
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: project.findProperty("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: project.findProperty("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD") ?: project.findProperty("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.getByName('release')
+            } else if (project.hasProperty('signWithDebugKey')) {
+                signingConfig signingConfigs.getByName('debug')
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
