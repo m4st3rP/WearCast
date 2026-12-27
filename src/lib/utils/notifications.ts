@@ -2,15 +2,19 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { browser } from '$app/environment';
 import { get, writable } from 'svelte/store';
-import { preferences, type Preferences } from '../stores/preferences';
+import { preferences } from '../stores/preferences';
 import { location } from '../stores/location';
 import { isWeatherFresh, weather } from '../stores/weather';
 import { fetchWeather } from './weather';
 import {
 	buildDailyNotificationSchedule,
+	buildScheduleSignature,
 	getCoveredUntilDate,
+	isSchedulableForecastForLocation,
 	type ScheduledOutfitNotification
 } from './schedule';
+
+export { buildScheduleSignature, isSchedulableForecastForLocation };
 
 const CHANNEL_ID = 'wearcast-daily';
 
@@ -123,7 +127,9 @@ export async function requestNotificationPermission(): Promise<
 	return 'unsupported';
 }
 
-export async function refreshAndroidDiagnostics() {
+let diagnosticsPromise: Promise<void> | null = null;
+
+export async function refreshAndroidDiagnostics(): Promise<void> {
 	if (!browser) return;
 
 	if (!Capacitor.isNativePlatform()) {
@@ -143,47 +149,56 @@ export async function refreshAndroidDiagnostics() {
 		return;
 	}
 
-	try {
-		const perm = await LocalNotifications.checkPermissions();
-		let exactAlarmState: 'granted' | 'denied' | 'unknown' = 'unknown';
+	const task = (async () => {
+		try {
+			const perm = await LocalNotifications.checkPermissions();
+			let exactAlarmState: 'granted' | 'denied' | 'unknown' = 'unknown';
 
-		if (
-			Capacitor.getPlatform() === 'android' &&
-			typeof LocalNotifications.checkExactNotificationSetting === 'function'
-		) {
-			try {
-				const exact = await LocalNotifications.checkExactNotificationSetting();
-				exactAlarmState = exact.exact_alarm === 'granted' ? 'granted' : 'denied';
-			} catch {
-				exactAlarmState = 'unknown';
+			if (
+				Capacitor.getPlatform() === 'android' &&
+				typeof LocalNotifications.checkExactNotificationSetting === 'function'
+			) {
+				try {
+					const exact = await LocalNotifications.checkExactNotificationSetting();
+					exactAlarmState = exact.exact_alarm === 'granted' ? 'granted' : 'denied';
+				} catch {
+					exactAlarmState = 'unknown';
+				}
 			}
-		}
 
-		let workerScheduled = false;
-		let ignoringBatteryOptimizations: boolean | null = null;
-		if (Capacitor.getPlatform() === 'android') {
-			try {
-				const nativeStatus = await WearCastNative.getReliabilityStatus();
-				workerScheduled = nativeStatus.workerScheduled;
-				ignoringBatteryOptimizations = nativeStatus.ignoringBatteryOptimizations;
-				exactAlarmState = nativeStatus.exactAlarmGranted ? 'granted' : 'denied';
-			} catch {
-				// Native bridge only exists inside compiled Android APK
+			let workerScheduled = false;
+			let ignoringBatteryOptimizations: boolean | null = null;
+			if (Capacitor.getPlatform() === 'android') {
+				try {
+					const nativeStatus = await WearCastNative.getReliabilityStatus();
+					workerScheduled = nativeStatus.workerScheduled;
+					ignoringBatteryOptimizations = nativeStatus.ignoringBatteryOptimizations;
+					exactAlarmState = nativeStatus.exactAlarmGranted ? 'granted' : 'denied';
+				} catch {
+					// Native bridge only exists inside compiled Android APK
+				}
 			}
-		}
 
-		notificationStatus.update((s) => ({
-			...s,
-			platform: Capacitor.getPlatform() as 'android' | 'ios',
-			permissionState:
-				perm.display === 'granted' ? 'granted' : perm.display === 'denied' ? 'denied' : 'prompt',
-			exactAlarmState,
-			backgroundWorkerActive: workerScheduled,
-			ignoringBatteryOptimizations
-		}));
-	} catch {
-		// Ignore diagnostics errors
-	}
+			notificationStatus.update((s) => ({
+				...s,
+				platform: Capacitor.getPlatform() as 'android' | 'ios',
+				permissionState:
+					perm.display === 'granted'
+						? 'granted'
+						: perm.display === 'denied'
+							? 'denied'
+							: 'prompt',
+				exactAlarmState,
+				backgroundWorkerActive: workerScheduled,
+				ignoringBatteryOptimizations
+			}));
+		} catch {
+			// Ignore diagnostics errors
+		}
+	})();
+
+	diagnosticsPromise = task;
+	await task;
 }
 
 export async function openAndroidBatterySettings(): Promise<boolean> {
@@ -206,40 +221,31 @@ export async function openAndroidExactAlarmSettings(): Promise<boolean> {
 	}
 }
 
-function buildScheduleSignature(
-	prefs: Preferences,
-	lat: number | null,
-	lon: number | null,
-	name: string | null,
-	fetchedAt: string | null
-): string {
-	return JSON.stringify([
-		prefs.notificationsEnabled,
-		prefs.notificationTime,
-		prefs.unitSystem,
-		prefs.sensitivity,
-		prefs.activityProfile,
-		prefs.shortsTemp,
-		prefs.sweaterTemp,
-		prefs.jacketTemp,
-		prefs.heavyJacketTemp,
-		prefs.accessoriesTemp,
-		prefs.umbrellaProb,
-		lat !== null ? lat.toFixed(3) : null,
-		lon !== null ? lon.toFixed(3) : null,
-		name,
-		fetchedAt
-	]);
-}
 
 let lastScheduledSignature = '';
+let scheduleGeneration = 0;
+let activeScheduleRun: Promise<void> | null = null;
+let queuedForceOption: boolean | null = null;
 
-export async function scheduleDailyNotification(options: { force?: boolean } = {}) {
+async function runScheduleDailyNotification(options: { force?: boolean } = {}) {
 	if (!browser) return;
+
+	const runGen = ++scheduleGeneration;
+
+	// Ensure Android exact-alarm diagnostics resolve before the first native scheduling pass
+	if (Capacitor.isNativePlatform()) {
+		if (!diagnosticsPromise && get(notificationStatus).exactAlarmState === 'unknown') {
+			await refreshAndroidDiagnostics();
+		} else if (diagnosticsPromise) {
+			await diagnosticsPromise;
+		}
+		if (runGen !== scheduleGeneration) return;
+	}
 
 	const prefs = get(preferences);
 	const loc = get(location);
 	const currentWeatherState = get(weather);
+	const currentDiagnostics = get(notificationStatus);
 
 	if (!prefs.notificationsEnabled || loc.lat === null || loc.lon === null) {
 		lastScheduledSignature = '';
@@ -281,29 +287,39 @@ export async function scheduleDailyNotification(options: { force?: boolean } = {
 		return;
 	}
 
+	const matchingCurrentData = isSchedulableForecastForLocation(currentWeatherState.data, loc)
+		? currentWeatherState.data
+		: null;
+
+	// Never overwrite real scheduled alarms with fabricated seasonal estimates
+	if (currentWeatherState.data?.isOfflineFallback && !options.force) {
+		return;
+	}
+
 	const sig = buildScheduleSignature(
 		prefs,
 		loc.lat,
 		loc.lon,
 		loc.name,
-		currentWeatherState.data?.fetchedAt ?? null
+		matchingCurrentData?.fetchedAt ?? null,
+		currentDiagnostics.exactAlarmState
 	);
-	if (!options.force && sig === lastScheduledSignature) {
+	if (!options.force && matchingCurrentData && sig === lastScheduledSignature) {
 		return;
 	}
 
 	try {
-		// Reuse fresh weather already fetched by weather store to avoid duplicate HTTP requests
-		let forecastData = currentWeatherState.data;
+		let forecastData = matchingCurrentData;
 		if (!forecastData || (!isWeatherFresh(forecastData) && options.force)) {
-			// If weather store is already actively loading on startup, defer until weather store emits
+			// If weather store is actively loading for this city, defer until it emits
 			if (currentWeatherState.loading && !options.force) {
 				return;
 			}
 			forecastData = await fetchWeather(loc.lat, loc.lon);
+			if (runGen !== scheduleGeneration) return;
 		}
 
-		if (!forecastData) return;
+		if (!isSchedulableForecastForLocation(forecastData, loc)) return;
 
 		const scheduleItems = buildDailyNotificationSchedule(
 			forecastData,
@@ -314,15 +330,16 @@ export async function scheduleDailyNotification(options: { force?: boolean } = {
 
 		if (Capacitor.isNativePlatform()) {
 			await ensureAndroidChannel();
+			if (runGen !== scheduleGeneration) return;
 
 			const pending = await LocalNotifications.getPending();
 			if (pending.notifications.length > 0) {
 				await LocalNotifications.cancel(pending);
 			}
 
-			const currentDiagnostics = get(notificationStatus);
+			const latestDiagnostics = get(notificationStatus);
 			const allowExact =
-				Capacitor.getPlatform() !== 'android' || currentDiagnostics.exactAlarmState === 'granted';
+				Capacitor.getPlatform() !== 'android' || latestDiagnostics.exactAlarmState === 'granted';
 
 			if (scheduleItems.length > 0) {
 				try {
@@ -391,7 +408,8 @@ export async function scheduleDailyNotification(options: { force?: boolean } = {
 			loc.lat,
 			loc.lon,
 			loc.name,
-			forecastData.fetchedAt
+			forecastData.fetchedAt,
+			get(notificationStatus).exactAlarmState
 		);
 
 		notificationStatus.update((s) => ({
@@ -402,7 +420,7 @@ export async function scheduleDailyNotification(options: { force?: boolean } = {
 		}));
 	} catch {
 		const fallbackWeather = get(weather).data;
-		if (fallbackWeather) {
+		if (isSchedulableForecastForLocation(fallbackWeather, loc)) {
 			const scheduleItems = buildDailyNotificationSchedule(
 				fallbackWeather,
 				prefs,
@@ -417,6 +435,33 @@ export async function scheduleDailyNotification(options: { force?: boolean } = {
 			}));
 		}
 	}
+}
+
+/**
+ * Single-flight serialized entry point so concurrent triggers (visibility, weather,
+ * preferences, manual sync) never interleave cancel() and schedule() operations.
+ */
+export async function scheduleDailyNotification(options: { force?: boolean } = {}): Promise<void> {
+	if (!browser) return;
+
+	if (activeScheduleRun) {
+		queuedForceOption = Boolean(queuedForceOption || options.force);
+		return activeScheduleRun;
+	}
+
+	activeScheduleRun = (async () => {
+		let nextForce = Boolean(options.force);
+		while (true) {
+			queuedForceOption = null;
+			await runScheduleDailyNotification({ force: nextForce });
+			if (queuedForceOption === null) break;
+			nextForce = queuedForceOption;
+		}
+	})().finally(() => {
+		activeScheduleRun = null;
+	});
+
+	return activeScheduleRun;
 }
 
 export async function sendTestNotification(): Promise<{ sent: boolean; message: string }> {
@@ -496,15 +541,18 @@ export function initNotificationLifecycle() {
 
 	document.addEventListener('visibilitychange', () => {
 		if (document.visibilityState === 'visible') {
-			refreshAndroidDiagnostics();
-			debouncedReschedule(400);
+			refreshAndroidDiagnostics().then(() => debouncedReschedule(200));
 		}
 	});
 
 	weather.subscribe((w) => {
-		if (w.data && !w.loading) {
+		if (w.data && !w.loading && !w.data.isOfflineFallback) {
 			debouncedReschedule(200);
 		}
+	});
+
+	location.subscribe(() => {
+		debouncedReschedule(400);
 	});
 
 	preferences.subscribe(() => {

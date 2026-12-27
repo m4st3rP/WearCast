@@ -2,6 +2,11 @@
 	import {
 		preferences,
 		setUnitSystem,
+		setActivityProfile,
+		setNotificationsEnabled,
+		setNotificationTime,
+		setSensitivity,
+		setUmbrellaProb,
 		resetPreferences,
 		updateThreshold,
 		THRESHOLD_BOUNDS_C,
@@ -50,8 +55,14 @@
 	let formattedSensitivity = $derived(
 		formatTempDeltaFromCelsius($preferences.sensitivity, $preferences.unitSystem, {
 			signed: true,
-			allowHalf: true
+			allowHalf: $preferences.unitSystem === 'metric'
 		})
+	);
+
+	let sensitivitySliderValue = $derived(
+		$preferences.unitSystem === 'imperial'
+			? Math.round($preferences.sensitivity * 1.8)
+			: $preferences.sensitivity
 	);
 
 	let minSensitivityLabel = $derived(
@@ -108,9 +119,15 @@
 		updateThreshold(key, celsius);
 	}
 
+	function handleSensitivityInput(rawDisplayValue: number) {
+		const celsius =
+			$preferences.unitSystem === 'imperial' ? rawDisplayValue / 1.8 : rawDisplayValue;
+		setSensitivity(celsius);
+	}
+
 	async function handleToggleNotifications() {
 		const nextEnabled = !$preferences.notificationsEnabled;
-		$preferences.notificationsEnabled = nextEnabled;
+		setNotificationsEnabled(nextEnabled);
 		if (nextEnabled) {
 			const perm = await requestNotificationPermission();
 			if (perm === 'denied') {
@@ -150,7 +167,7 @@
 	}
 
 	function formatQueueDate(date: Date): string {
-		return date.toLocaleDateString('en-US', {
+		return date.toLocaleDateString(undefined, {
 			weekday: 'short',
 			month: 'short',
 			day: 'numeric'
@@ -249,7 +266,7 @@
 								<button
 									type="button"
 									aria-pressed={$preferences.activityProfile === act.id}
-									onclick={() => ($preferences.activityProfile = act.id)}
+									onclick={() => setActivityProfile(act.id)}
 									class="min-h-[44px] rounded-xl border text-sm font-medium transition-colors {$preferences.activityProfile ===
 									act.id
 										? 'border-[#0F62FE] bg-[#0F62FE]/8 text-[#0F62FE] dark:border-[#60A5FA] dark:bg-[#60A5FA]/12 dark:text-[#60A5FA]'
@@ -304,7 +321,9 @@
 							<input
 								id="notif-time"
 								type="time"
-								bind:value={$preferences.notificationTime}
+								value={$preferences.notificationTime}
+								oninput={(e) => setNotificationTime(e.currentTarget.value)}
+								onchange={(e) => setNotificationTime(e.currentTarget.value)}
 								class="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-sm text-slate-900 tabular-nums focus:border-[#0F62FE] focus:outline-none dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-100 dark:focus:border-[#60A5FA]"
 							/>
 						</div>
@@ -467,10 +486,11 @@
 					<input
 						id="sensitivity"
 						type="range"
-						min="-5"
-						max="5"
-						step="0.5"
-						bind:value={$preferences.sensitivity}
+						min={$preferences.unitSystem === 'imperial' ? -9 : -5}
+						max={$preferences.unitSystem === 'imperial' ? 9 : 5}
+						step={$preferences.unitSystem === 'imperial' ? 1 : 0.5}
+						value={sensitivitySliderValue}
+						oninput={(e) => handleSensitivityInput(Number(e.currentTarget.value))}
 						class="w-full cursor-pointer"
 					/>
 				</div>
@@ -601,7 +621,8 @@
 							min="10"
 							max="100"
 							step="5"
-							bind:value={$preferences.umbrellaProb}
+							value={$preferences.umbrellaProb}
+							oninput={(e) => setUmbrellaProb(Number(e.currentTarget.value))}
 							class="w-full cursor-pointer"
 						/>
 					</div>

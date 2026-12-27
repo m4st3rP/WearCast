@@ -1,9 +1,13 @@
 import { writable } from 'svelte/store';
 import { browser } from '$app/environment';
 import type { UnitSystem } from '../utils/utci';
+import type { ActivityProfile } from '../utils/recommendation';
 import {
 	applyThresholdUpdate,
+	clampSensitivity,
+	clampUmbrellaProb,
 	defaultPreferences,
+	isValidTime,
 	resetThresholdsPreservingDelivery,
 	sanitizePreferences,
 	THRESHOLD_BOUNDS_C,
@@ -42,18 +46,53 @@ export function setUnitSystem(unitSystem: UnitSystem) {
 	preferences.update((prefs) => (prefs.unitSystem === unitSystem ? prefs : { ...prefs, unitSystem }));
 }
 
-export function toggleUnitSystem() {
-	preferences.update((prefs) => ({
-		...prefs,
-		unitSystem: prefs.unitSystem === 'metric' ? 'imperial' : 'metric'
-	}));
+export function setActivityProfile(activityProfile: ActivityProfile) {
+	preferences.update((prefs) =>
+		prefs.activityProfile === activityProfile ? prefs : { ...prefs, activityProfile }
+	);
 }
 
-export function nudgeSensitivity(deltaCelsius: number) {
+export function setNotificationsEnabled(notificationsEnabled: boolean) {
+	preferences.update((prefs) =>
+		prefs.notificationsEnabled === notificationsEnabled
+			? prefs
+			: { ...prefs, notificationsEnabled }
+	);
+}
+
+export function setNotificationTime(rawTime: string) {
+	if (!isValidTime(rawTime)) return;
+	preferences.update((prefs) =>
+		prefs.notificationTime === rawTime ? prefs : { ...prefs, notificationTime: rawTime }
+	);
+}
+
+export function setUmbrellaProb(rawProb: number) {
+	const umbrellaProb = clampUmbrellaProb(rawProb);
+	preferences.update((prefs) =>
+		prefs.umbrellaProb === umbrellaProb ? prefs : { ...prefs, umbrellaProb }
+	);
+}
+
+export function setSensitivity(rawCelsius: number) {
+	const sensitivity = clampSensitivity(rawCelsius);
+	preferences.update((prefs) =>
+		prefs.sensitivity === sensitivity ? prefs : { ...prefs, sensitivity }
+	);
+}
+
+/**
+ * Nudges sensitivity by `deltaCelsius`, clamped to [-5, +5]°C.
+ * Returns `{ changed, value }` so UI feedback can indicate when a limit is reached.
+ */
+export function nudgeSensitivity(deltaCelsius: number): { changed: boolean; value: number } {
+	let result = { changed: false, value: 0 };
 	preferences.update((prefs) => {
-		const next = Math.max(-5, Math.min(5, Math.round((prefs.sensitivity + deltaCelsius) * 2) / 2));
-		return { ...prefs, sensitivity: next };
+		const next = clampSensitivity(Math.round((prefs.sensitivity + deltaCelsius) * 2) / 2);
+		result = { changed: next !== prefs.sensitivity, value: next };
+		return next === prefs.sensitivity ? prefs : { ...prefs, sensitivity: next };
 	});
+	return result;
 }
 
 export function resetPreferences() {

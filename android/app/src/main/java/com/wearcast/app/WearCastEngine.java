@@ -1,13 +1,22 @@
 package com.wearcast.app;
 
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
+import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TimeZone;
 
 /**
- * Pure Java thermal and outfit recommendation engine mirroring src/lib/utils/utci.ts
- * and src/lib/utils/recommendation.ts. Kept free of Android framework imports so it
- * can be verified directly against shared golden vectors with plain JVM JUnit tests.
+ * Pure Java thermal, outfit recommendation, layering summary, and schedule delay engine
+ * mirroring src/lib/utils/utci.ts and src/lib/utils/recommendation.ts. Kept free of
+ * Android framework imports so it can be verified directly against shared golden vectors
+ * with plain JVM JUnit tests.
  */
 public final class WearCastEngine {
 
@@ -72,12 +81,37 @@ public final class WearCastEngine {
         }
     }
 
+    private static final class PhaseSummary {
+        final String label;
+        final double perceivedUtciC;
+        final String tops;
+        final boolean isRaining;
+
+        PhaseSummary(String label, double perceivedUtciC, String tops, boolean isRaining) {
+            this.label = label;
+            this.perceivedUtciC = perceivedUtciC;
+            this.tops = tops;
+            this.isRaining = isRaining;
+        }
+    }
+
     private static double round1(double n) {
         return Math.round(n * 10.0) / 10.0;
     }
 
     private static double smoothPositive(double x, double smoothness) {
         return 0.5 * (x + Math.sqrt(x * x + smoothness));
+    }
+
+    private static String formatTempFromCelsius(double tempC, boolean isMetric) {
+        double value = isMetric ? tempC : (tempC * 9.0 / 5.0 + 32.0);
+        return Math.round(value) + (isMetric ? "°C" : "°F");
+    }
+
+    private static String formatTempDeltaFromCelsius(double deltaC, boolean isMetric) {
+        double scaled = isMetric ? Math.abs(deltaC) : Math.abs(deltaC) * (9.0 / 5.0);
+        long rounded = Math.max(1L, Math.round(scaled));
+        return rounded + (isMetric ? "°C" : "°F");
     }
 
     /**
@@ -220,5 +254,212 @@ public final class WearCastEngine {
             isWindy,
             isHighUv
         );
+    }
+
+    /**
+     * Builds the full day notification body with Morning/Afternoon/Evening phase layering
+     * advice matching src/lib/utils/recommendation.ts#getRecommendation in 'day' mode.
+     */
+    public static String buildDaySummary(
+        OutfitResult baseOutfit,
+        int[] hours,
+        double[] utcis,
+        int[] precipProbs,
+        double[] winds,
+        double[] uvs,
+        boolean[] isDays,
+        boolean isMetric,
+        OutfitConfig cfg
+    ) {
+        List<PhaseSummary> phases = new ArrayList<>();
+        String[] phaseLabels = new String[] { "Morning", "Afternoon", "Evening" };
+        int[] minHours = new int[] { 6, 12, 18 };
+        int[] maxHours = new int[] { 11, 17, 23 };
+
+        int len = hours != null ? hours.length : 0;
+        for (int p = 0; p < 3; p++) {
+            double utciSum = 0.0;
+            int count = 0;
+            int maxPrecip = 0;
+            double maxWind = 0.0;
+            double maxUv = 0.0;
+
+            for (int i = 0; i < len; i++) {
+                int h = hours[i];
+                if (h < minHours[p] || h > maxHours[p]) continue;
+                utciSum += utcis[i];
+                count++;
+                maxPrecip = Math.max(maxPrecip, precipProbs[i]);
+                maxWind = Math.max(maxWind, winds[i]);
+                if (isDays[i]) {
+                    maxUv = Math.max(maxUv, uvs[i]);
+                }
+            }
+
+            if (count > 0) {
+                double avgUtci = utciSum / count;
+                OutfitResult phaseOutfit = evaluateOutfit(avgUtci, maxPrecip, maxWind, maxUv, cfg);
+                phases.add(
+                    new PhaseSummary(
+                        phaseLabels[p],
+                        phaseOutfit.perceivedUtciC,
+                        phaseOutfit.tops,
+                        phaseOutfit.isRaining
+                    )
+                );
+            }
+        }
+
+        String layeringAdvice = null;
+        if (phases.size() >= 2) {
+            PhaseSummary warmest = phases.get(0);
+            PhaseSummary coolest = phases.get(0);
+            Set<String> distinctTops = new HashSet<>();
+            for (PhaseSummary phase : phases) {
+                if (phase.perceivedUtciC > warmest.perceivedUtciC) warmest = phase;
+                if (phase.perceivedUtciC < coolest.perceivedUtciC) coolest = phase;
+                distinctTops.add(phase.tops);
+            }
+
+            double swingC = Math.abs(warmest.perceivedUtciC - coolest.perceivedUtciC);
+            if (distinctTops.size() > 1 || swingC >= 6.0) {
+                String coolStr = formatTempFromCelsius(coolest.perceivedUtciC, isMetric);
+                String warmStr = formatTempFromCelsius(warmest.perceivedUtciC, isMetric);
+                String deltaStr = formatTempDeltaFromCelsius(swingC, isMetric);
+                String rangeDesc = coolStr.equals(warmStr)
+                    ? ("around " + coolStr)
+                    : (coolStr + " to " + warmStr);
+                String warmestLower = warmest.tops.toLowerCase(Locale.US);
+                boolean warmestIsHeavyCoat =
+                    warmestLower.contains("heavy winter coat") ||
+                    warmestLower.contains("insulated waterproof coat");
+
+                if (!coolest.tops.equals(warmest.tops) && !warmest.isRaining && !warmestIsHeavyCoat && swingC >= 3.0) {
+                    layeringAdvice =
+                        "Feels " +
+                        coolStr +
+                        " (" +
+                        coolest.label.toLowerCase(Locale.US) +
+                        ") to " +
+                        warmStr +
+                        " (" +
+                        warmest.label.toLowerCase(Locale.US) +
+                        ") — layer so you can shed to " +
+                        warmestLower +
+                        ".";
+                } else if (!coolest.tops.equals(warmest.tops) && warmest.isRaining) {
+                    layeringAdvice =
+                        "Feels " +
+                        rangeDesc +
+                        " — dress in adaptable layers and pack rain gear for " +
+                        warmest.label.toLowerCase(Locale.US) +
+                        ".";
+                } else if (coolest.isRaining && !warmest.isRaining) {
+                    layeringAdvice =
+                        "Showers likely in the " +
+                        coolest.label.toLowerCase(Locale.US) +
+                        " (" +
+                        rangeDesc +
+                        ") — bring waterproof protection early.";
+                } else if (distinctTops.size() > 1) {
+                    layeringAdvice =
+                        "Conditions shift across the window (" +
+                        rangeDesc +
+                        ") — keep a packable outer layer ready.";
+                } else {
+                    layeringAdvice =
+                        "Feels " +
+                        coolStr +
+                        " (" +
+                        coolest.label.toLowerCase(Locale.US) +
+                        ") to " +
+                        warmStr +
+                        " (" +
+                        warmest.label.toLowerCase(Locale.US) +
+                        ") — a " +
+                        deltaStr +
+                        " swing; keep layers adjustable.";
+                }
+            }
+        }
+
+        StringBuilder body = new StringBuilder();
+        body.append(baseOutfit.tops)
+            .append(" with ")
+            .append(baseOutfit.bottoms.toLowerCase(Locale.US))
+            .append(".");
+        if (layeringAdvice != null) {
+            body.append(" ").append(layeringAdvice);
+        } else if (!baseOutfit.accessories.isEmpty()) {
+            body.append(" Bring: ")
+                .append(String.join(", ", baseOutfit.accessories))
+                .append(".");
+        }
+        return body.toString();
+    }
+
+    /**
+     * Pure delay calculation for the next uncovered morning worker run (coveredUntilDate + 1 day,
+     * or next local occurrence of notificationTime).
+     */
+    public static long computeNextUncoveredDelayMs(
+        String notificationTime,
+        String coveredUntilDate,
+        long nowMillis,
+        TimeZone tz
+    ) {
+        int hour = 7;
+        int minute = 0;
+        if (notificationTime != null) {
+            try {
+                String[] parts = notificationTime.split(":");
+                if (parts.length == 2) {
+                    hour = Math.max(0, Math.min(23, Integer.parseInt(parts[0].trim())));
+                    minute = Math.max(0, Math.min(59, Integer.parseInt(parts[1].trim())));
+                }
+            } catch (NumberFormatException ignored) {
+                // Keep 07:00 default
+            }
+        }
+
+        TimeZone safeTz = tz != null ? tz : TimeZone.getDefault();
+        Calendar now = Calendar.getInstance(safeTz);
+        now.setTimeInMillis(nowMillis);
+
+        Calendar target = Calendar.getInstance(safeTz);
+        target.setTimeInMillis(nowMillis);
+        target.set(Calendar.HOUR_OF_DAY, hour);
+        target.set(Calendar.MINUTE, minute);
+        target.set(Calendar.SECOND, 0);
+        target.set(Calendar.MILLISECOND, 0);
+
+        if (coveredUntilDate != null && !coveredUntilDate.isEmpty()) {
+            try {
+                SimpleDateFormat isoDay = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                isoDay.setTimeZone(safeTz);
+                isoDay.setLenient(false);
+                Date parsed = isoDay.parse(coveredUntilDate);
+                if (parsed != null) {
+                    Calendar afterCovered = Calendar.getInstance(safeTz);
+                    afterCovered.setTime(parsed);
+                    afterCovered.add(Calendar.DAY_OF_YEAR, 1);
+                    afterCovered.set(Calendar.HOUR_OF_DAY, hour);
+                    afterCovered.set(Calendar.MINUTE, minute);
+                    afterCovered.set(Calendar.SECOND, 0);
+                    afterCovered.set(Calendar.MILLISECOND, 0);
+                    if (afterCovered.after(now)) {
+                        target = afterCovered;
+                    }
+                }
+            } catch (ParseException ignored) {
+                // Fall back to next morning occurrence
+            }
+        }
+
+        if (!target.after(now)) {
+            target.add(Calendar.DAY_OF_YEAR, 1);
+        }
+
+        return Math.max(60_000L, target.getTimeInMillis() - nowMillis);
     }
 }

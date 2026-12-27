@@ -9,7 +9,6 @@ export interface LocationState {
 	lon: number | null;
 	name: string | null;
 	country: string | null;
-	isDefaultPreview: boolean;
 	error: string | null;
 	loading: boolean;
 	searchResults: SavedCity[] | null;
@@ -31,7 +30,6 @@ const defaultLocation: LocationState = {
 	lon: QUICK_CITIES[0].lon,
 	name: QUICK_CITIES[0].name,
 	country: QUICK_CITIES[0].country,
-	isDefaultPreview: true,
 	error: null,
 	loading: false,
 	searchResults: null,
@@ -66,7 +64,6 @@ function loadInitialLocation(): LocationState {
 				lon: parsed.lon,
 				name: parsed.name || 'Saved Location',
 				country: parsed.country || null,
-				isDefaultPreview: Boolean(parsed.isDefaultPreview),
 				savedCities: savedCities.length > 0 ? savedCities : defaultLocation.savedCities
 			};
 		}
@@ -89,7 +86,6 @@ if (browser) {
 						lon: value.lon,
 						name: value.name,
 						country: value.country,
-						isDefaultPreview: value.isDefaultPreview,
 						savedCities: value.savedCities
 					})
 				);
@@ -101,7 +97,7 @@ if (browser) {
 }
 
 function upsertSavedCity(existing: SavedCity[], city: SavedCity): SavedCity[] {
-	const filtered = existing.filter((c) => !isSameCity(c, city, 0.02));
+	const filtered = existing.filter((c) => !isSameCity(c, city));
 	return [city, ...filtered].slice(0, 6);
 }
 
@@ -138,7 +134,6 @@ export function requestLocation(): Promise<boolean> {
 					lon,
 					name: gpsCity.name,
 					country: gpsCity.country,
-					isDefaultPreview: false,
 					error: null,
 					loading: false,
 					searchResults: null,
@@ -254,7 +249,6 @@ export function setLocationManual(name: string, lat: number, lon: number, countr
 		lon,
 		name,
 		country: country || null,
-		isDefaultPreview: false,
 		error: null,
 		loading: false,
 		searchResults: null,

@@ -14,6 +14,7 @@ import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
+import androidx.work.ExistingWorkPolicy;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 import java.io.BufferedReader;
@@ -55,6 +56,16 @@ public class DailyWeatherWorker extends Worker {
         super(context, params);
     }
 
+    private boolean hasNotificationPermission(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return (
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            );
+        }
+        return true;
+    }
+
     @NonNull
     @Override
     public Result doWork() {
@@ -75,7 +86,23 @@ public class DailyWeatherWorker extends Worker {
 
         // Avoid duplicate alerts on days already covered by Capacitor alarms (Days 1-15)
         if (coveredUntil != null && !coveredUntil.isEmpty() && todayStr.compareTo(coveredUntil) <= 0) {
-            WearCastNativePlugin.scheduleNextWorkerRun(context, notificationTime, coveredUntil);
+            WearCastNativePlugin.scheduleNextWorkerRun(
+                context,
+                notificationTime,
+                coveredUntil,
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            );
+            return Result.success();
+        }
+
+        // Skip network fetch if OS notification permission is currently revoked, but keep the chain alive
+        if (!hasNotificationPermission(context)) {
+            WearCastNativePlugin.scheduleNextWorkerRun(
+                context,
+                notificationTime,
+                todayStr,
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            );
             return Result.success();
         }
 
@@ -101,15 +128,15 @@ public class DailyWeatherWorker extends Worker {
         boolean isMetric = !"imperial".equals(unitSystem);
         int targetHour = WearCastNativePlugin.parseNotificationHour(notificationTime);
 
-        // Thresholds are always persisted canonically in °C by WearCastNativePlugin
+        // Thresholds are persisted canonically in °C as exact decimal strings
         WearCastEngine.OutfitConfig config = new WearCastEngine.OutfitConfig(
-            prefs.getFloat("shortsTemp", 22f),
-            prefs.getFloat("sweaterTemp", 19f),
-            prefs.getFloat("jacketTemp", 14f),
-            prefs.getFloat("heavyJacketTemp", 4f),
-            prefs.getFloat("accessoriesTemp", 0f),
+            WearCastNativePlugin.readDoublePref(prefs, "shortsTemp", 22.0),
+            WearCastNativePlugin.readDoublePref(prefs, "sweaterTemp", 19.0),
+            WearCastNativePlugin.readDoublePref(prefs, "jacketTemp", 14.0),
+            WearCastNativePlugin.readDoublePref(prefs, "heavyJacketTemp", 4.0),
+            WearCastNativePlugin.readDoublePref(prefs, "accessoriesTemp", 0.0),
             prefs.getInt("umbrellaProb", 40),
-            prefs.getFloat("sensitivity", 0f),
+            WearCastNativePlugin.readDoublePref(prefs, "sensitivity", 0.0),
             prefs.getString("activityProfile", "casual")
         );
 
@@ -148,7 +175,12 @@ public class DailyWeatherWorker extends Worker {
             JSONArray isDays = hourly.getJSONArray("is_day");
 
             int startHour = Math.min(20, Math.max(6, targetHour));
+            List<Integer> wakingHours = new ArrayList<>();
             List<Double> wakingUtcIs = new ArrayList<>();
+            List<Integer> wakingPrecips = new ArrayList<>();
+            List<Double> wakingWinds = new ArrayList<>();
+            List<Double> wakingUvs = new ArrayList<>();
+            List<Boolean> wakingIsDays = new ArrayList<>();
             int maxPrecip = 0;
             double maxWind = 0.0;
             double maxDayUv = 0.0;
@@ -158,23 +190,46 @@ public class DailyWeatherWorker extends Worker {
                 int hour = extractHour(t);
                 if (hour < startHour || hour > 22) continue;
 
+                double windKmh = winds.optDouble(i, 8.0);
+                int precip = (int) Math.round(precipProbs.optDouble(i, 0.0));
+                double uv = uvs.optDouble(i, 0.0);
+                boolean isDay = isDays.optInt(i, 1) == 1;
+
                 double utciC = WearCastEngine.calculateUtciCelsius(
                     temps.optDouble(i, 15.0),
                     humidities.optDouble(i, 55.0),
-                    winds.optDouble(i, 8.0),
+                    windKmh,
                     solars.optDouble(i, 0.0)
                 );
+
+                wakingHours.add(hour);
                 wakingUtcIs.add(utciC);
-                maxPrecip = Math.max(maxPrecip, (int) Math.round(precipProbs.optDouble(i, 0.0)));
-                maxWind = Math.max(maxWind, winds.optDouble(i, 0.0));
-                if (isDays.optInt(i, 1) == 1) {
-                    maxDayUv = Math.max(maxDayUv, uvs.optDouble(i, 0.0));
+                wakingPrecips.add(precip);
+                wakingWinds.add(windKmh);
+                wakingUvs.add(uv);
+                wakingIsDays.add(isDay);
+
+                maxPrecip = Math.max(maxPrecip, precip);
+                maxWind = Math.max(maxWind, windKmh);
+                if (isDay) {
+                    maxDayUv = Math.max(maxDayUv, uv);
                 }
             }
 
-            double[] utciArr = new double[wakingUtcIs.size()];
-            for (int i = 0; i < wakingUtcIs.size(); i++) {
+            int n = wakingUtcIs.size();
+            int[] hourArr = new int[n];
+            double[] utciArr = new double[n];
+            int[] precipArr = new int[n];
+            double[] windArr = new double[n];
+            double[] uvArr = new double[n];
+            boolean[] isDayArr = new boolean[n];
+            for (int i = 0; i < n; i++) {
+                hourArr[i] = wakingHours.get(i);
                 utciArr[i] = wakingUtcIs.get(i);
+                precipArr[i] = wakingPrecips.get(i);
+                windArr[i] = wakingWinds.get(i);
+                uvArr[i] = wakingUvs.get(i);
+                isDayArr[i] = wakingIsDays.get(i);
             }
             double representativeUtciC = WearCastEngine.computeRepresentativeDayUtci(utciArr);
 
@@ -191,16 +246,17 @@ public class DailyWeatherWorker extends Worker {
                 config
             );
 
-            StringBuilder body = new StringBuilder();
-            body.append(outfit.tops)
-                .append(" with ")
-                .append(outfit.bottoms.toLowerCase(Locale.US))
-                .append(".");
-            if (!outfit.accessories.isEmpty()) {
-                body.append(" Bring: ")
-                    .append(String.join(", ", outfit.accessories))
-                    .append(".");
-            }
+            String body = WearCastEngine.buildDaySummary(
+                outfit,
+                hourArr,
+                utciArr,
+                precipArr,
+                windArr,
+                uvArr,
+                isDayArr,
+                isMetric,
+                config
+            );
 
             double displayMin = isMetric ? tempMinC : (tempMinC * 9.0 / 5.0 + 32.0);
             double displayMax = isMetric ? tempMaxC : (tempMaxC * 9.0 / 5.0 + 32.0);
@@ -215,27 +271,47 @@ public class DailyWeatherWorker extends Worker {
                 locationName
             );
 
-            postNotification(context, title, body.toString());
+            postNotification(context, title, body);
 
-            // Schedule tomorrow's exact morning run (eliminates PeriodicWorkRequest drift)
-            WearCastNativePlugin.scheduleNextWorkerRun(context, notificationTime, todayStr);
+            // Append tomorrow's run without cancelling the currently executing worker
+            WearCastNativePlugin.scheduleNextWorkerRun(
+                context,
+                notificationTime,
+                todayStr,
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            );
             return Result.success();
         } catch (HttpStatusException e) {
             // Do not infinitely retry client errors (4xx); retry transient 5xx up to limit
             if (e.statusCode >= 500 && getRunAttemptCount() < MAX_RETRY_ATTEMPTS) {
                 return Result.retry();
             }
-            WearCastNativePlugin.scheduleNextWorkerRun(context, notificationTime, todayStr);
+            WearCastNativePlugin.scheduleNextWorkerRun(
+                context,
+                notificationTime,
+                todayStr,
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            );
             return Result.failure();
         } catch (JSONException e) {
             // Permanent payload parse error — schedule tomorrow instead of tight retry loop
-            WearCastNativePlugin.scheduleNextWorkerRun(context, notificationTime, todayStr);
+            WearCastNativePlugin.scheduleNextWorkerRun(
+                context,
+                notificationTime,
+                todayStr,
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            );
             return Result.failure();
         } catch (IOException e) {
             if (getRunAttemptCount() < MAX_RETRY_ATTEMPTS) {
                 return Result.retry();
             }
-            WearCastNativePlugin.scheduleNextWorkerRun(context, notificationTime, todayStr);
+            WearCastNativePlugin.scheduleNextWorkerRun(
+                context,
+                notificationTime,
+                todayStr,
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            );
             return Result.failure();
         }
     }
@@ -278,13 +354,8 @@ public class DailyWeatherWorker extends Worker {
     }
 
     private void postNotification(Context context, String title, String body) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                return;
-            }
+        if (!hasNotificationPermission(context)) {
+            return;
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

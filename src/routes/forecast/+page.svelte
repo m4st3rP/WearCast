@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { location } from '$lib/stores/location';
 	import { weather, updateWeather, loadSeasonalOfflineEstimate } from '$lib/stores/weather';
-	import { preferences } from '$lib/stores/preferences';
+	import { preferences, setActivityProfile } from '$lib/stores/preferences';
+	import { getDateKeyForUtcOffset } from '$lib/utils/weather';
 	import { buildDayWeatherSlice, diffCalendarDays, parseNotificationTime } from '$lib/utils/schedule';
 	import { getRecommendation, type ActivityProfile } from '$lib/utils/recommendation';
 	import {
@@ -25,8 +26,8 @@
 	let forecastRows = $derived.by(() => {
 		if (!$weather.data) return [];
 		const targetHour = parseNotificationTime($preferences.notificationTime).hours;
-		const cityToday = $weather.data.currentDate;
-		// Filter out days strictly before the city's current date (e.g. from older cache)
+		const cityToday = getDateKeyForUtcOffset($weather.data.utcOffsetSeconds);
+		// Filter out days strictly before the city's live calendar date (e.g. from older cache)
 		const upcomingDays = $weather.data.dailyDays
 			.filter((d) => !cityToday || diffCalendarDays(cityToday, d.date) >= 0)
 			.slice(0, 7);
@@ -41,8 +42,8 @@
 					? 'Today'
 					: dayDiff === 1
 						? 'Tomorrow'
-						: dateObj.toLocaleDateString('en-US', { weekday: 'long' });
-			const shortDate = dateObj.toLocaleDateString('en-US', {
+						: dateObj.toLocaleDateString(undefined, { weekday: 'long' });
+			const shortDate = dateObj.toLocaleDateString(undefined, {
 				month: 'short',
 				day: 'numeric'
 			});
@@ -62,7 +63,7 @@
 	}
 
 	function setActivity(profile: ActivityProfile) {
-		preferences.update((p) => ({ ...p, activityProfile: profile }));
+		setActivityProfile(profile);
 	}
 
 	function displayNum(celsius: number): number {

@@ -77,6 +77,8 @@ export interface Recommendation extends OutfitSnapshot {
 	phases: DayPhaseOutfit[];
 	advisories: string[];
 	representativeUtciC: number;
+	effectivePrecipProb: number;
+	effectiveWindKmh: number;
 }
 
 export const ACTIVITY_METABOLIC_SHIFT_C: Record<ActivityProfile, number> = {
@@ -411,6 +413,8 @@ export function getRecommendation(
 		return {
 			...fallback,
 			representativeUtciC: weather.current.utci,
+			effectivePrecipProb: weather.daily.precipProbMax,
+			effectiveWindKmh: weather.current.windSpeed,
 			summary: `${fallback.tops} with ${fallback.bottoms.toLowerCase()}.`,
 			layeringAdvice: null,
 			phases: [],
@@ -420,7 +424,7 @@ export function getRecommendation(
 
 	const startDateStr = weather.currentDate || getDateFromIso(hourly.time[0]);
 
-	// Scope precip, wind, and UV consistently between baseOutfit and advisories
+	// Scope precip, wind, and UV consistently to the same lookahead horizon
 	const nearTermEnd = mode === 'current' ? Math.min(hourly.time.length, 8) : hourly.time.length;
 	const activePrecipSlice = hourly.precipProb.slice(0, nearTermEnd);
 	const activeWindSlice = hourly.windSpeed.slice(0, nearTermEnd);
@@ -432,9 +436,9 @@ export function getRecommendation(
 			? Math.max(mode === 'current' ? weather.current.windSpeed : 0, ...activeWindSlice)
 			: weather.current.windSpeed;
 
-	// UV applies only during daylight hours of the relevant day (never recommend SPF at 9 PM for tomorrow noon)
+	// UV applies only during daylight hours within the same lookahead window & relevant day
 	let effectiveUv = 0;
-	for (let i = 0; i < hourly.time.length; i++) {
+	for (let i = 0; i < nearTermEnd; i++) {
 		const isRelevantDay = mode === 'day' || getDateFromIso(hourly.time[i]) === startDateStr;
 		const isDaylight = hourly.isDay?.[i] ?? true;
 		if (isRelevantDay && isDaylight) {
@@ -463,6 +467,7 @@ export function getRecommendation(
 		meta: PhaseMeta;
 		indices: number[];
 	}> = [];
+	let seenNonOvernightBucket = false;
 
 	for (let idx = 0; idx < hourly.time.length; idx++) {
 		const t = hourly.time[idx];
@@ -470,10 +475,14 @@ export function getRecommendation(
 		const hour = getHourFromIso(t);
 		const meta = classifyHourPhase(hour);
 
-		// In 'day' mode skip pre-dawn overnight hours; in 'current' mode skip overnight only
-		// if it falls strictly in the middle of a cross-midnight window (keep if starting overnight)
-		if (meta.kind === 'overnight' && (mode === 'day' || idx > 0)) {
+		// In 'day' mode skip pre-dawn overnight hours; in 'current' mode keep the full
+		// initial overnight block if the window begins overnight, but skip later overnight
+		// hours after daytime/evening buckets.
+		if (meta.kind === 'overnight' && (mode === 'day' || seenNonOvernightBucket)) {
 			continue;
+		}
+		if (meta.kind !== 'overnight') {
+			seenNonOvernightBucket = true;
 		}
 
 		const key = `${dateStr}|${meta.kind}`;
@@ -528,13 +537,17 @@ export function getRecommendation(
 			const coolStr = formatTempFromCelsius(coolest.perceivedUtci, prefs.unitSystem);
 			const warmStr = formatTempFromCelsius(warmest.perceivedUtci, prefs.unitSystem);
 			const deltaStr = formatTempDeltaFromCelsius(swingC, prefs.unitSystem, { minOne: true });
+			const rangeDesc = coolStr === warmStr ? `around ${coolStr}` : `${coolStr} to ${warmStr}`;
+			const warmestIsHeavyCoat = /heavy winter coat|insulated waterproof coat/i.test(warmest.tops);
 
-			if (coolest.tops !== warmest.tops && !warmest.isRaining) {
+			if (coolest.tops !== warmest.tops && !warmest.isRaining && !warmestIsHeavyCoat && swingC >= 3) {
 				layeringAdvice = `Feels ${coolStr} (${coolest.label.toLowerCase()}) to ${warmStr} (${warmest.label.toLowerCase()}) — layer so you can shed to ${warmest.tops.toLowerCase()}.`;
 			} else if (coolest.tops !== warmest.tops && warmest.isRaining) {
-				layeringAdvice = `Feels ${coolStr} (${coolest.label.toLowerCase()}) to ${warmStr} (${warmest.label.toLowerCase()}) — dress in adaptable layers and pack rain gear for ${warmest.label.toLowerCase()}.`;
+				layeringAdvice = `Feels ${rangeDesc} — dress in adaptable layers and pack rain gear for ${warmest.label.toLowerCase()}.`;
+			} else if (coolest.isRaining && !warmest.isRaining) {
+				layeringAdvice = `Showers likely in the ${coolest.label.toLowerCase()} (${rangeDesc}) — bring waterproof protection early.`;
 			} else if (distinctTops.size > 1) {
-				layeringAdvice = `Conditions shift across the window (${coolStr} to ${warmStr}) — keep a packable outer layer ready.`;
+				layeringAdvice = `Conditions shift across the window (${rangeDesc}) — keep a packable outer layer ready.`;
 			} else {
 				layeringAdvice = `Feels ${coolStr} (${coolest.label.toLowerCase()}) to ${warmStr} (${warmest.label.toLowerCase()}) — a ${deltaStr} swing; keep layers adjustable.`;
 			}
@@ -568,6 +581,8 @@ export function getRecommendation(
 	return {
 		...baseOutfit,
 		representativeUtciC,
+		effectivePrecipProb: effectivePrecip,
+		effectiveWindKmh: effectiveWind,
 		summary: summaryParts.join(' '),
 		layeringAdvice,
 		phases,

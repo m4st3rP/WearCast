@@ -54,14 +54,24 @@ function clamp(val: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, val));
 }
 
-function isValidTime(value: unknown): value is string {
+export function isValidTime(value: unknown): value is string {
 	return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
 
+export function clampSensitivity(value: number): number {
+	if (!Number.isFinite(value)) return defaultPreferences.sensitivity;
+	return Math.round(clamp(value, -5, 5) * 10) / 10;
+}
+
+export function clampUmbrellaProb(value: number): number {
+	if (!Number.isFinite(value)) return defaultPreferences.umbrellaProb;
+	return Math.round(clamp(value, 10, 100) / 5) * 5;
+}
+
 /**
- * Enforces valid bounds and strict monotonic spacing (at least 1°C separation)
- * across layered top thresholds: heavyJacketTemp < jacketTemp < sweaterTemp,
- * eliminating unreachable dead-zone tiers.
+ * Enforces valid bounds, strict monotonic spacing (at least 1°C separation)
+ * across layered top thresholds (heavyJacketTemp < jacketTemp < sweaterTemp),
+ * and prevents contradictory heavy-coat + shorts overlaps (shortsTemp >= heavyJacketTemp + 2).
  */
 export function applyThresholdUpdate(
 	prefs: Preferences,
@@ -90,6 +100,15 @@ export function applyThresholdUpdate(
 					next.jacketTemp + 1,
 					THRESHOLD_BOUNDS_C.sweaterTemp.min,
 					THRESHOLD_BOUNDS_C.sweaterTemp.max
+				)
+			);
+		}
+		if (next.shortsTemp < next.heavyJacketTemp + 2) {
+			next.shortsTemp = round1(
+				clamp(
+					next.heavyJacketTemp + 2,
+					THRESHOLD_BOUNDS_C.shortsTemp.min,
+					THRESHOLD_BOUNDS_C.shortsTemp.max
 				)
 			);
 		}
@@ -131,6 +150,16 @@ export function applyThresholdUpdate(
 				)
 			);
 		}
+	} else if (key === 'shortsTemp') {
+		if (next.heavyJacketTemp > next.shortsTemp - 2) {
+			next.heavyJacketTemp = round1(
+				clamp(
+					next.shortsTemp - 2,
+					THRESHOLD_BOUNDS_C.heavyJacketTemp.min,
+					THRESHOLD_BOUNDS_C.heavyJacketTemp.max
+				)
+			);
+		}
 	}
 
 	return next;
@@ -162,12 +191,12 @@ export function sanitizePreferences(
 
 	const rawSensitivity =
 		typeof parsed.sensitivity === 'number' && Number.isFinite(parsed.sensitivity)
-			? Math.round(clamp(parsed.sensitivity, -5, 5) * 2) / 2
+			? clampSensitivity(parsed.sensitivity)
 			: defaultPreferences.sensitivity;
 
 	const rawUmbrella =
 		typeof parsed.umbrellaProb === 'number' && Number.isFinite(parsed.umbrellaProb)
-			? Math.round(clamp(parsed.umbrellaProb, 10, 100) / 5) * 5
+			? clampUmbrellaProb(parsed.umbrellaProb)
 			: defaultPreferences.umbrellaProb;
 
 	let sanitized: Preferences = {
@@ -196,6 +225,7 @@ export function sanitizePreferences(
 	sanitized = applyThresholdUpdate(sanitized, 'heavyJacketTemp', sanitized.heavyJacketTemp);
 	sanitized = applyThresholdUpdate(sanitized, 'jacketTemp', sanitized.jacketTemp);
 	sanitized = applyThresholdUpdate(sanitized, 'sweaterTemp', sanitized.sweaterTemp);
+	sanitized = applyThresholdUpdate(sanitized, 'shortsTemp', sanitized.shortsTemp);
 
 	return sanitized;
 }

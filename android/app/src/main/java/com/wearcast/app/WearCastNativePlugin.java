@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
+import androidx.core.content.ContextCompat;
 import androidx.work.Constraints;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
@@ -19,11 +20,10 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import java.text.SimpleDateFormat;
-import java.util.Calendar;
-import java.util.Date;
+import com.google.common.util.concurrent.ListenableFuture;
 import java.util.List;
 import java.util.Locale;
+import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 
 @CapacitorPlugin(name = "WearCastNative")
@@ -31,6 +31,26 @@ public class WearCastNativePlugin extends Plugin {
 
     public static final String PREFS_NAME = "wearcast_bg_config";
     public static final String UNIQUE_WORK_NAME = "wearcast_daily_outfit_worker";
+
+    /**
+     * Reads a double preference persisted as a canonical String (avoiding float precision drift)
+     * while remaining backward-compatible with legacy Float entries written by earlier versions.
+     */
+    public static double readDoublePref(SharedPreferences prefs, String key, double fallback) {
+        Object raw = prefs.getAll().get(key);
+        if (raw instanceof String) {
+            try {
+                double parsed = Double.parseDouble((String) raw);
+                if (Double.isFinite(parsed)) return parsed;
+            } catch (NumberFormatException ignored) {
+                return fallback;
+            }
+        } else if (raw instanceof Number) {
+            double val = ((Number) raw).doubleValue();
+            if (Double.isFinite(val)) return val;
+        }
+        return fallback;
+    }
 
     @PluginMethod
     public void syncBackgroundWorker(PluginCall call) {
@@ -59,13 +79,13 @@ public class WearCastNativePlugin extends Plugin {
             .putString("locationName", locationName)
             .putString("notificationTime", notificationTime)
             .putString("unitSystem", unitSystem)
-            .putFloat("sensitivity", (float) sensitivity)
+            .putString("sensitivity", Double.toString(sensitivity))
             .putString("activityProfile", activityProfile)
-            .putFloat("shortsTemp", (float) shortsTemp)
-            .putFloat("sweaterTemp", (float) sweaterTemp)
-            .putFloat("jacketTemp", (float) jacketTemp)
-            .putFloat("heavyJacketTemp", (float) heavyJacketTemp)
-            .putFloat("accessoriesTemp", (float) accessoriesTemp)
+            .putString("shortsTemp", Double.toString(shortsTemp))
+            .putString("sweaterTemp", Double.toString(sweaterTemp))
+            .putString("jacketTemp", Double.toString(jacketTemp))
+            .putString("heavyJacketTemp", Double.toString(heavyJacketTemp))
+            .putString("accessoriesTemp", Double.toString(accessoriesTemp))
             .putInt("umbrellaProb", umbrellaProb)
             .putString("coveredUntilDate", coveredUntilDate)
             .apply();
@@ -79,7 +99,13 @@ public class WearCastNativePlugin extends Plugin {
             return;
         }
 
-        long initialDelayMs = scheduleNextWorkerRun(context, notificationTime, coveredUntilDate);
+        // External sync replaces any stale queued work with the updated schedule
+        long initialDelayMs = scheduleNextWorkerRun(
+            context,
+            notificationTime,
+            coveredUntilDate,
+            ExistingWorkPolicy.REPLACE
+        );
 
         JSObject result = new JSObject();
         result.put("scheduled", true);
@@ -90,41 +116,53 @@ public class WearCastNativePlugin extends Plugin {
     @PluginMethod
     public void getReliabilityStatus(PluginCall call) {
         Context context = getContext();
-        boolean exactAlarmGranted = true;
+        final boolean exactAlarmGranted;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
             exactAlarmGranted = am != null && am.canScheduleExactAlarms();
+        } else {
+            exactAlarmGranted = true;
         }
 
-        boolean ignoringBattery = true;
+        final boolean ignoringBattery;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
             ignoringBattery = pm != null && pm.isIgnoringBatteryOptimizations(context.getPackageName());
+        } else {
+            ignoringBattery = true;
         }
 
-        boolean workerScheduled = false;
-        try {
-            List<WorkInfo> infos = WorkManager.getInstance(context)
-                .getWorkInfosForUniqueWork(UNIQUE_WORK_NAME)
-                .get(3, TimeUnit.SECONDS);
-            for (WorkInfo info : infos) {
-                if (
-                    info.getState() == WorkInfo.State.ENQUEUED ||
-                    info.getState() == WorkInfo.State.RUNNING
-                ) {
-                    workerScheduled = true;
-                    break;
+        ListenableFuture<List<WorkInfo>> future = WorkManager.getInstance(context)
+            .getWorkInfosForUniqueWork(UNIQUE_WORK_NAME);
+
+        future.addListener(
+            () -> {
+                boolean workerScheduled = false;
+                try {
+                    List<WorkInfo> infos = future.get();
+                    if (infos != null) {
+                        for (WorkInfo info : infos) {
+                            if (
+                                info.getState() == WorkInfo.State.ENQUEUED ||
+                                info.getState() == WorkInfo.State.RUNNING
+                            ) {
+                                workerScheduled = true;
+                                break;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                    workerScheduled = false;
                 }
-            }
-        } catch (Exception ignored) {
-            workerScheduled = false;
-        }
 
-        JSObject result = new JSObject();
-        result.put("exactAlarmGranted", exactAlarmGranted);
-        result.put("ignoringBatteryOptimizations", ignoringBattery);
-        result.put("workerScheduled", workerScheduled);
-        call.resolve(result);
+                JSObject result = new JSObject();
+                result.put("exactAlarmGranted", exactAlarmGranted);
+                result.put("ignoringBatteryOptimizations", ignoringBattery);
+                result.put("workerScheduled", workerScheduled);
+                call.resolve(result);
+            },
+            ContextCompat.getMainExecutor(context)
+        );
     }
 
     @PluginMethod
@@ -195,13 +233,22 @@ public class WearCastNativePlugin extends Plugin {
      * Schedules a single OneTimeWorkRequest for the exact morning of the first uncovered
      * calendar day (coveredUntilDate + 1 day), avoiding 14 days of wasted wakeups and
      * eliminating PeriodicWorkRequest clock drift across DST and Doze mode.
+     *
+     * Callers inside DailyWeatherWorker MUST pass ExistingWorkPolicy.APPEND_OR_REPLACE so
+     * the currently running worker does not cancel itself mid-execution.
      */
     public static long scheduleNextWorkerRun(
         Context context,
         String notificationTime,
-        String coveredUntilDate
+        String coveredUntilDate,
+        ExistingWorkPolicy policy
     ) {
-        long delayMs = computeNextUncoveredDelayMs(notificationTime, coveredUntilDate);
+        long delayMs = WearCastEngine.computeNextUncoveredDelayMs(
+            notificationTime,
+            coveredUntilDate,
+            System.currentTimeMillis(),
+            TimeZone.getDefault()
+        );
 
         Constraints constraints = new Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -212,57 +259,7 @@ public class WearCastNativePlugin extends Plugin {
             .setConstraints(constraints)
             .build();
 
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            UNIQUE_WORK_NAME,
-            ExistingWorkPolicy.REPLACE,
-            request
-        );
+        WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request);
         return delayMs;
-    }
-
-    private static long computeNextUncoveredDelayMs(String notificationTime, String coveredUntilDate) {
-        int hour = 7;
-        int minute = 0;
-        try {
-            String[] parts = notificationTime.split(":");
-            hour = Math.max(0, Math.min(23, Integer.parseInt(parts[0])));
-            minute = Math.max(0, Math.min(59, Integer.parseInt(parts[1])));
-        } catch (Exception ignored) {
-            // Keep 07:00 default
-        }
-
-        Calendar now = Calendar.getInstance();
-        Calendar target = Calendar.getInstance();
-        target.set(Calendar.HOUR_OF_DAY, hour);
-        target.set(Calendar.MINUTE, minute);
-        target.set(Calendar.SECOND, 0);
-        target.set(Calendar.MILLISECOND, 0);
-
-        if (coveredUntilDate != null && !coveredUntilDate.isEmpty()) {
-            try {
-                SimpleDateFormat isoDay = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
-                Date parsed = isoDay.parse(coveredUntilDate);
-                if (parsed != null) {
-                    Calendar afterCovered = Calendar.getInstance();
-                    afterCovered.setTime(parsed);
-                    afterCovered.add(Calendar.DAY_OF_YEAR, 1);
-                    afterCovered.set(Calendar.HOUR_OF_DAY, hour);
-                    afterCovered.set(Calendar.MINUTE, minute);
-                    afterCovered.set(Calendar.SECOND, 0);
-                    afterCovered.set(Calendar.MILLISECOND, 0);
-                    if (afterCovered.after(now)) {
-                        target = afterCovered;
-                    }
-                }
-            } catch (Exception ignored) {
-                // Fall back to next morning occurrence
-            }
-        }
-
-        if (!target.after(now)) {
-            target.add(Calendar.DAY_OF_YEAR, 1);
-        }
-
-        return Math.max(60_000L, target.getTimeInMillis() - now.getTimeInMillis());
     }
 }

@@ -27,6 +27,7 @@
 
 	function closeSheet() {
 		open = false;
+		searchQuery = '';
 		clearSearchResults();
 	}
 
@@ -83,6 +84,7 @@
 	async function handleUseGps() {
 		const succeeded = await requestLocation();
 		if (succeeded) {
+			searchQuery = '';
 			open = false;
 		}
 	}

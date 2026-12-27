@@ -42,11 +42,6 @@ export function round1(n: number): number {
 	return Math.round(n * 10) / 10;
 }
 
-export function convertTempFromCelsius(c: number, unitSystem: UnitSystem): number {
-	const value = unitSystem === 'imperial' ? celsiusToFahrenheit(c) : c;
-	return round1(value);
-}
-
 export function displayTempFromCelsius(c: number, unitSystem: UnitSystem): number {
 	return Math.round(unitSystem === 'imperial' ? celsiusToFahrenheit(c) : c);
 }

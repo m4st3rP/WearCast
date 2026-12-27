@@ -9,8 +9,6 @@ export interface DailyForecastDay {
 	weatherCode: number;
 	tempMax: number; // °C
 	tempMin: number; // °C
-	feelsLikeMax: number; // °C
-	feelsLikeMin: number; // °C
 	utciMax: number; // °C
 	utciMin: number; // °C
 	precipProbMax: number; // %
@@ -20,17 +18,18 @@ export interface DailyForecastDay {
 }
 
 export interface WeatherData {
-	schemaVersion: 2;
+	schemaVersion: 3;
+	lat: number;
+	lon: number;
 	timezone: string;
 	utcOffsetSeconds: number;
-	currentDate: string; // YYYY-MM-DD in location timezone
+	currentDate: string; // YYYY-MM-DD in location timezone at fetch time
 	fetchedAt: string; // ISO UTC timestamp
 	isOfflineFallback?: boolean;
 	isStaleCache?: boolean;
 	current: {
 		time: string; // YYYY-MM-DDTHH:mm in location timezone
 		temp: number; // °C
-		feelsLike: number; // °C
 		utci: number; // °C
 		humidity: number; // %
 		weatherCode: number;
@@ -43,15 +42,12 @@ export interface WeatherData {
 		precipProbMax: number;
 		tempMax: number; // °C
 		tempMin: number; // °C
-		feelsLikeMax: number; // °C
-		feelsLikeMin: number; // °C
 		uvMax: number;
 	};
 	dailyDays: DailyForecastDay[];
 	hourly: {
 		time: string[];
 		temp: number[]; // °C
-		feelsLike: number[]; // °C
 		utci: number[]; // °C
 		humidity: number[]; // %
 		windSpeed: number[]; // km/h
@@ -65,7 +61,35 @@ export interface WeatherData {
 const FETCH_TIMEOUT_MS = 12_000;
 
 /**
- * Matches Open-Meteo's local `current.time` (e.g. "2026-12-20T14:15")
+ * Computes the current calendar date (YYYY-MM-DD) in a target UTC offset (in seconds)
+ * so cached weather payloads stay aligned with the queried city's live timezone.
+ */
+export function getDateKeyForUtcOffset(utcOffsetSeconds: number, now: Date = new Date()): string {
+	const shifted = new Date(now.getTime() + utcOffsetSeconds * 1000);
+	const yyyy = shifted.getUTCFullYear();
+	const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+	const dd = String(shifted.getUTCDate()).padStart(2, '0');
+	return `${yyyy}-${mm}-${dd}`;
+}
+
+/**
+ * Computes the current local hour string (YYYY-MM-DDTHH:00) in a target UTC offset
+ * so stale cached forecasts advance through their hourly timeline rather than freezing.
+ */
+export function getLocalHourIsoForUtcOffset(
+	utcOffsetSeconds: number,
+	now: Date = new Date()
+): string {
+	const shifted = new Date(now.getTime() + utcOffsetSeconds * 1000);
+	const yyyy = shifted.getUTCFullYear();
+	const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+	const dd = String(shifted.getUTCDate()).padStart(2, '0');
+	const hh = String(shifted.getUTCHours()).padStart(2, '0');
+	return `${yyyy}-${mm}-${dd}T${hh}:00`;
+}
+
+/**
+ * Matches an ISO local timestamp (e.g. "2026-12-20T14:15")
  * against `hourly.time` (e.g. "2026-12-20T14:00") without UTC drift.
  */
 export function findCurrentHourIndex(hourlyTimes: string[], currentLocalTime?: string): number {
@@ -75,6 +99,17 @@ export function findCurrentHourIndex(hourlyTimes: string[], currentLocalTime?: s
 		const targetHour = `${currentLocalTime.slice(0, 13)}:00`;
 		const exactIdx = hourlyTimes.indexOf(targetHour);
 		if (exactIdx !== -1) return exactIdx;
+
+		// If targetHour is not an exact match (e.g., past or before range), pick closest lexically/chronologically
+		let closestTargetIdx = 0;
+		for (let i = 0; i < hourlyTimes.length; i++) {
+			if (hourlyTimes[i] <= targetHour) {
+				closestTargetIdx = i;
+			} else {
+				break;
+			}
+		}
+		return closestTargetIdx;
 	}
 
 	const nowMs = Date.now();
@@ -95,21 +130,33 @@ export function findCurrentHourIndex(hourlyTimes: string[], currentLocalTime?: s
 }
 
 /**
- * Computes the current calendar date (YYYY-MM-DD) in a target UTC offset (in seconds)
- * so cached weather payloads stay aligned with the queried city's timezone.
+ * Resolves the live current hour index in a WeatherData payload.
+ * When live/fresh, aligns with Open-Meteo's `current.time`; when cached/stale,
+ * advances cleanly to the city's current clock hour using `utcOffsetSeconds`.
  */
-export function getDateKeyForUtcOffset(utcOffsetSeconds: number, now: Date = new Date()): string {
-	const shifted = new Date(now.getTime() + utcOffsetSeconds * 1000);
-	const yyyy = shifted.getUTCFullYear();
-	const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-	const dd = String(shifted.getUTCDate()).padStart(2, '0');
-	return `${yyyy}-${mm}-${dd}`;
+export function resolveLiveHourIndex(
+	weather: Pick<WeatherData, 'hourly' | 'current' | 'utcOffsetSeconds' | 'isStaleCache' | 'fetchedAt'>,
+	now: Date = new Date()
+): number {
+	const liveCityHourIso = getLocalHourIsoForUtcOffset(weather.utcOffsetSeconds, now);
+	const fetchedMs = Date.parse(weather.fetchedAt);
+	const isAged =
+		Boolean(weather.isStaleCache) ||
+		(!Number.isNaN(fetchedMs) && now.getTime() - fetchedMs >= 45 * 60 * 1000);
+
+	if (isAged) {
+		const exactLive = weather.hourly.time.indexOf(liveCityHourIso);
+		if (exactLive !== -1) return exactLive;
+		return findCurrentHourIndex(weather.hourly.time, liveCityHourIso);
+	}
+
+	return findCurrentHourIndex(weather.hourly.time, weather.current.time);
 }
 
 /**
  * Fetches 14 days of hourly and daily weather from Open-Meteo in canonical SI units (°C, km/h)
- * and computes UTCI locally. Includes an AbortController timeout so slow mobile networks
- * never hang indefinitely.
+ * and computes UTCI-calibrated felt temperature locally. Includes an AbortController timeout
+ * so slow mobile networks never hang indefinitely.
  */
 export async function fetchWeather(
 	lat: number,
@@ -119,12 +166,11 @@ export async function fetchWeather(
 	const params = new URLSearchParams({
 		latitude: String(lat),
 		longitude: String(lon),
-		current:
-			'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m',
+		current: 'temperature_2m,relative_humidity_2m,is_day,precipitation,weather_code,wind_speed_10m',
 		hourly:
-			'temperature_2m,relative_humidity_2m,apparent_temperature,precipitation_probability,precipitation,weather_code,wind_speed_10m,shortwave_radiation,uv_index,is_day',
+			'temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,shortwave_radiation,uv_index,is_day',
 		daily:
-			'weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max,uv_index_max',
+			'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max,uv_index_max',
 		forecast_days: '14',
 		timezone: 'auto'
 	});
@@ -166,15 +212,14 @@ export async function fetchWeather(
 	const data = await res.json();
 
 	const hourlyTime: string[] = data.hourly?.time ?? [];
-	const hourlyTempC: number[] = data.hourly?.temperature_2m ?? [];
-	const hourlyFeelsC: number[] = data.hourly?.apparent_temperature ?? [];
-	const hourlyHumidity: number[] = data.hourly?.relative_humidity_2m ?? [];
-	const hourlyWindKmh: number[] = data.hourly?.wind_speed_10m ?? [];
-	const hourlySolar: number[] = data.hourly?.shortwave_radiation ?? [];
-	const hourlyPrecipProb: number[] = data.hourly?.precipitation_probability ?? [];
-	const hourlyUv: number[] = data.hourly?.uv_index ?? [];
-	const hourlyCode: number[] = data.hourly?.weather_code ?? [];
-	const hourlyIsDayNum: number[] = data.hourly?.is_day ?? [];
+	const hourlyTempC: Array<number | null> = data.hourly?.temperature_2m ?? [];
+	const hourlyHumidity: Array<number | null> = data.hourly?.relative_humidity_2m ?? [];
+	const hourlyWindKmh: Array<number | null> = data.hourly?.wind_speed_10m ?? [];
+	const hourlySolar: Array<number | null> = data.hourly?.shortwave_radiation ?? [];
+	const hourlyPrecipProb: Array<number | null> = data.hourly?.precipitation_probability ?? [];
+	const hourlyUv: Array<number | null> = data.hourly?.uv_index ?? [];
+	const hourlyCode: Array<number | null> = data.hourly?.weather_code ?? [];
+	const hourlyIsDayNum: Array<number | null> = data.hourly?.is_day ?? [];
 
 	const hourlyUtciC = hourlyTime.map((_, i) =>
 		calculateUtciCelsius(
@@ -187,8 +232,6 @@ export async function fetchWeather(
 
 	const currentIdx = findCurrentHourIndex(hourlyTime, data.current?.time);
 	const currentTempC = data.current?.temperature_2m ?? hourlyTempC[currentIdx] ?? 15;
-	const currentFeelsC =
-		data.current?.apparent_temperature ?? hourlyFeelsC[currentIdx] ?? currentTempC;
 	const currentHumidity = data.current?.relative_humidity_2m ?? hourlyHumidity[currentIdx] ?? 55;
 	const currentWindKmh = data.current?.wind_speed_10m ?? hourlyWindKmh[currentIdx] ?? 8;
 	const currentSolar = hourlySolar[currentIdx] ?? 0;
@@ -216,21 +259,15 @@ export async function fetchWeather(
 			}
 		}
 		const dayUtciMinC =
-			dayUtcIs.length > 0
-				? Math.min(...dayUtcIs)
-				: (data.daily.apparent_temperature_min?.[idx] ?? 10);
+			dayUtcIs.length > 0 ? Math.min(...dayUtcIs) : (data.daily.temperature_2m_min?.[idx] ?? 10);
 		const dayUtciMaxC =
-			dayUtcIs.length > 0
-				? Math.max(...dayUtcIs)
-				: (data.daily.apparent_temperature_max?.[idx] ?? 18);
+			dayUtcIs.length > 0 ? Math.max(...dayUtcIs) : (data.daily.temperature_2m_max?.[idx] ?? 18);
 
 		return {
 			date: dateStr,
 			weatherCode: data.daily.weather_code?.[idx] ?? 2,
 			tempMax: round1(data.daily.temperature_2m_max?.[idx] ?? 18),
 			tempMin: round1(data.daily.temperature_2m_min?.[idx] ?? 10),
-			feelsLikeMax: round1(data.daily.apparent_temperature_max?.[idx] ?? 18),
-			feelsLikeMin: round1(data.daily.apparent_temperature_min?.[idx] ?? 10),
 			utciMax: round1(dayUtciMaxC),
 			utciMin: round1(dayUtciMinC),
 			precipProbMax: Math.round(data.daily.precipitation_probability_max?.[idx] ?? 0),
@@ -246,13 +283,13 @@ export async function fetchWeather(
 			precipProbMax: 0,
 			tempMax: round1(currentTempC + 3),
 			tempMin: round1(currentTempC - 3),
-			feelsLikeMax: round1(currentFeelsC + 3),
-			feelsLikeMin: round1(currentFeelsC - 3),
 			uvMax: round1(hourlyUv[currentIdx] ?? 1)
 		};
 
 	return {
-		schemaVersion: 2,
+		schemaVersion: 3,
+		lat,
+		lon,
 		timezone: data.timezone || 'UTC',
 		utcOffsetSeconds,
 		currentDate,
@@ -262,7 +299,6 @@ export async function fetchWeather(
 		current: {
 			time: currentTimeStr,
 			temp: round1(currentTempC),
-			feelsLike: round1(currentFeelsC),
 			utci: round1(currentUtciC),
 			humidity: Math.round(currentHumidity),
 			weatherCode: data.current?.weather_code ?? hourlyCode[currentIdx] ?? 2,
@@ -275,21 +311,18 @@ export async function fetchWeather(
 			precipProbMax: todayDaily.precipProbMax,
 			tempMax: todayDaily.tempMax,
 			tempMin: todayDaily.tempMin,
-			feelsLikeMax: todayDaily.feelsLikeMax,
-			feelsLikeMin: todayDaily.feelsLikeMin,
 			uvMax: todayDaily.uvMax
 		},
 		dailyDays,
 		hourly: {
 			time: hourlyTime,
 			temp: hourlyTempC.map((t) => round1(t ?? 15)),
-			feelsLike: hourlyFeelsC.map((t) => round1(t ?? 15)),
 			utci: hourlyUtciC,
 			humidity: hourlyHumidity.map((h) => Math.round(h ?? 55)),
 			windSpeed: hourlyWindKmh.map((w) => round1(w ?? 8)),
 			precipProb: hourlyPrecipProb.map((p) => Math.round(p ?? 0)),
 			uvIndex: hourlyUv.map((u) => round1(u ?? 0)),
-			weatherCode: hourlyCode,
+			weatherCode: hourlyCode.map((c) => c ?? 2),
 			isDay: hourlyIsDayNum.map((v) => v === 1)
 		}
 	};
@@ -299,7 +332,11 @@ export async function fetchWeather(
  * Generates a deterministic, hemisphere- and season-aware offline estimate in canonical SI
  * units (°C, km/h) for opt-in offline previews and deterministic unit tests.
  */
-export function buildFallbackWeather(lat: number, now: Date = new Date()): WeatherData {
+export function buildFallbackWeather(
+	lat: number,
+	now: Date = new Date(),
+	lon = 0
+): WeatherData {
 	const absLat = Math.abs(lat);
 	const month = now.getMonth(); // 0..11
 	// Peak summer around July (month 6) in northern hemisphere, January (month 0) in southern
@@ -310,7 +347,6 @@ export function buildFallbackWeather(lat: number, now: Date = new Date()): Weath
 
 	const hourlyTime: string[] = [];
 	const hourlyTemp: number[] = [];
-	const hourlyFeels: number[] = [];
 	const hourlyUtci: number[] = [];
 	const hourlyHumidity: number[] = [];
 	const hourlyWind: number[] = [];
@@ -350,7 +386,6 @@ export function buildFallbackWeather(lat: number, now: Date = new Date()): Weath
 				? Math.max(0, Math.sin(((h - 7) / 11) * Math.PI) * (rainDay ? 140 : 540))
 				: 0;
 			const utciC = calculateUtciCelsius(tempC, humidity, windKmh, solar);
-			const feelsC = round1(tempC - (windKmh > 15 ? 1.5 : 0.4));
 			const precipProb = rainDay ? (h >= 11 && h <= 18 ? 65 : 35) : 10;
 			const uv = isDay ? round1((solar / 600) * 6) : 0;
 			const code = rainDay ? (h >= 11 && h <= 18 ? 61 : 3) : h >= 10 && h <= 16 ? 1 : 2;
@@ -359,7 +394,6 @@ export function buildFallbackWeather(lat: number, now: Date = new Date()): Weath
 			dayUtcIsC.push(utciC);
 
 			hourlyTemp.push(tempC);
-			hourlyFeels.push(feelsC);
 			hourlyUtci.push(utciC);
 			hourlyHumidity.push(humidity);
 			hourlyWind.push(windKmh);
@@ -374,8 +408,6 @@ export function buildFallbackWeather(lat: number, now: Date = new Date()): Weath
 			weatherCode: rainDay ? 61 : 2,
 			tempMax: round1(Math.max(...dayTempsC)),
 			tempMin: round1(Math.min(...dayTempsC)),
-			feelsLikeMax: round1(Math.max(...dayTempsC) - 0.5),
-			feelsLikeMin: round1(Math.min(...dayTempsC) - 1.2),
 			utciMax: round1(Math.max(...dayUtcIsC)),
 			utciMin: round1(Math.min(...dayUtcIsC)),
 			precipProbMax: rainDay ? 65 : 15,
@@ -390,7 +422,9 @@ export function buildFallbackWeather(lat: number, now: Date = new Date()): Weath
 	const utcOffsetSeconds = -now.getTimezoneOffset() * 60;
 
 	return {
-		schemaVersion: 2,
+		schemaVersion: 3,
+		lat,
+		lon,
 		timezone: 'local',
 		utcOffsetSeconds,
 		currentDate: today.date,
@@ -400,7 +434,6 @@ export function buildFallbackWeather(lat: number, now: Date = new Date()): Weath
 		current: {
 			time: hourlyTime[curHour] || hourlyTime[0],
 			temp: hourlyTemp[curHour],
-			feelsLike: hourlyFeels[curHour],
 			utci: hourlyUtci[curHour],
 			humidity: hourlyHumidity[curHour],
 			weatherCode: hourlyCode[curHour],
@@ -413,15 +446,12 @@ export function buildFallbackWeather(lat: number, now: Date = new Date()): Weath
 			precipProbMax: today.precipProbMax,
 			tempMax: today.tempMax,
 			tempMin: today.tempMin,
-			feelsLikeMax: today.feelsLikeMax,
-			feelsLikeMin: today.feelsLikeMin,
 			uvMax: today.uvMax
 		},
 		dailyDays,
 		hourly: {
 			time: hourlyTime,
 			temp: hourlyTemp,
-			feelsLike: hourlyFeels,
 			utci: hourlyUtci,
 			humidity: hourlyHumidity,
 			windSpeed: hourlyWind,

@@ -8,8 +8,8 @@
 		QUICK_CITIES
 	} from '$lib/stores/location';
 	import { weather, updateWeather, loadSeasonalOfflineEstimate } from '$lib/stores/weather';
-	import { preferences, nudgeSensitivity } from '$lib/stores/preferences';
-	import { findCurrentHourIndex } from '$lib/utils/weather';
+	import { preferences, nudgeSensitivity, setActivityProfile } from '$lib/stores/preferences';
+	import { getDateKeyForUtcOffset, resolveLiveHourIndex } from '$lib/utils/weather';
 	import {
 		getPointRecommendation,
 		getRecommendation,
@@ -22,10 +22,35 @@
 		formatWindFromKmh,
 		getWeatherCodeInfo
 	} from '$lib/utils/utci';
-	import Icons from '$lib/components/Icons.svelte';
+	import Icons, { type UiIconKind } from '$lib/components/Icons.svelte';
 
 	let selectedHourOffset = $state<number | null>(null);
 	let feedbackNote = $state<string | null>(null);
+	let nowMs = $state(Date.now());
+
+	// Keep live hour index & stale cache age ticking while the tab stays open
+	$effect(() => {
+		const id = setInterval(() => {
+			nowMs = Date.now();
+		}, 60_000);
+		return () => clearInterval(id);
+	});
+
+	// Always reset hour inspection whenever the active city changes (header sheet, GPS, or quick list)
+	let activeCoordsKey = $derived(
+		$location.lat !== null && $location.lon !== null
+			? `${$location.lat.toFixed(3)},${$location.lon.toFixed(3)}`
+			: ''
+	);
+	let lastCoordsKey = '';
+	$effect(() => {
+		if (activeCoordsKey && activeCoordsKey !== lastCoordsKey) {
+			if (lastCoordsKey !== '') {
+				selectedHourOffset = null;
+			}
+			lastCoordsKey = activeCoordsKey;
+		}
+	});
 
 	const activityOptions: Array<{ id: ActivityProfile; label: string; hint: string }> = [
 		{ id: 'casual', label: 'Casual', hint: 'Standard pace' },
@@ -35,7 +60,16 @@
 
 	let currentHourIdx = $derived.by(() => {
 		if (!$weather.data) return 0;
-		return findCurrentHourIndex($weather.data.hourly.time, $weather.data.current.time);
+		return resolveLiveHourIndex($weather.data, new Date(nowMs));
+	});
+
+	let useLiveHourlyNow = $derived.by(() => {
+		if (!$weather.data) return false;
+		const fetchedMs = Date.parse($weather.data.fetchedAt);
+		return (
+			Boolean($weather.data.isStaleCache) ||
+			(!Number.isNaN(fetchedMs) && nowMs - fetchedMs >= 45 * 60 * 1000)
+		);
 	});
 
 	let upcomingHours = $derived.by(() => {
@@ -69,6 +103,8 @@
 				precipProb: h.precipProb[idx],
 				windSpeed: h.windSpeed[idx],
 				uvIndex: h.uvIndex[idx],
+				isDay: h.isDay[idx],
+				weatherCode: h.weatherCode[idx],
 				icon: codeInfo.icon,
 				conditionLabel: codeInfo.label,
 				rec: pointRec
@@ -82,13 +118,29 @@
 		const h = $weather.data.hourly;
 		const start = Math.max(0, currentHourIdx);
 		const end = Math.min(h.time.length, start + 16);
+		const liveHour = upcomingHours[0];
+		const liveDate = getDateKeyForUtcOffset($weather.data.utcOffsetSeconds, new Date(nowMs));
 
 		const windowWeather = {
 			...$weather.data,
+			currentDate: liveDate,
+			current:
+				useLiveHourlyNow && liveHour
+					? {
+							...$weather.data.current,
+							time: liveHour.timeStr,
+							temp: liveHour.temp,
+							utci: liveHour.utci,
+							humidity: liveHour.humidity,
+							windSpeed: liveHour.windSpeed,
+							uvIndex: liveHour.uvIndex,
+							weatherCode: liveHour.weatherCode,
+							isDay: liveHour.isDay
+						}
+					: $weather.data.current,
 			hourly: {
 				time: h.time.slice(start, end),
 				temp: h.temp.slice(start, end),
-				feelsLike: h.feelsLike.slice(start, end),
 				utci: h.utci.slice(start, end),
 				humidity: h.humidity.slice(start, end),
 				windSpeed: h.windSpeed.slice(start, end),
@@ -112,12 +164,23 @@
 		return dayRecommendation;
 	});
 
+	let accessoriesIcon = $derived.by((): UiIconKind => {
+		if (!activeOutfit) return 'umbrella';
+		if (activeOutfit.isRaining) return 'umbrella';
+		if (activeOutfit.isHighUv) return 'sun-uv';
+		if (activeOutfit.accessories.length > 0) return 'check';
+		return 'check';
+	});
+
 	let currentCondition = $derived.by(() => {
 		if (!$weather.data) return null;
+		if (useLiveHourlyNow && upcomingHours[0]) {
+			return getWeatherCodeInfo(upcomingHours[0].weatherCode, upcomingHours[0].isDay);
+		}
 		return getWeatherCodeInfo($weather.data.current.weatherCode, $weather.data.current.isDay);
 	});
 
-	// Unified conditions readout: stays synchronized whether viewing Now or an inspected future hour
+	// Unified conditions readout: stays synchronized whether viewing Now, aged cache, or an inspected future hour
 	let displayedConditions = $derived.by(() => {
 		if (!$weather.data) return null;
 		if (inspectedHour) {
@@ -133,16 +196,17 @@
 				uvIndex: inspectedHour.uvIndex
 			};
 		}
+		const liveHour = useLiveHourlyNow ? upcomingHours[0] : null;
 		return {
 			label: `${currentCondition?.label || 'Current Conditions'} · ${$location.name}`,
 			shortLabel: currentCondition?.label || 'Current',
 			icon: currentCondition?.icon ?? ('partly-cloudy' as const),
-			tempC: $weather.data.current.temp,
-			utciC: $weather.data.current.utci,
-			windKmh: $weather.data.current.windSpeed,
+			tempC: liveHour ? liveHour.temp : $weather.data.current.temp,
+			utciC: liveHour ? liveHour.utci : $weather.data.current.utci,
+			windKmh: liveHour ? liveHour.windSpeed : $weather.data.current.windSpeed,
 			precipProb: upcomingHours[0]?.precipProb ?? $weather.data.daily.precipProbMax,
-			humidity: $weather.data.current.humidity,
-			uvIndex: $weather.data.current.uvIndex
+			humidity: liveHour ? liveHour.humidity : $weather.data.current.humidity,
+			uvIndex: liveHour ? liveHour.uvIndex : $weather.data.current.uvIndex
 		};
 	});
 
@@ -157,29 +221,33 @@
 
 	let cacheAgeLabel = $derived.by(() => {
 		if (!$weather.data?.fetchedAt) return '';
-		const diffMins = Math.max(1, Math.round((Date.now() - Date.parse($weather.data.fetchedAt)) / 60000));
+		const diffMins = Math.max(1, Math.round((nowMs - Date.parse($weather.data.fetchedAt)) / 60000));
 		if (diffMins < 60) return `${diffMins}m ago`;
 		const hours = Math.round(diffMins / 60);
 		return `${hours}h ago`;
 	});
 
 	function setActivity(profile: ActivityProfile) {
-		preferences.update((p) => ({ ...p, activityProfile: profile }));
+		setActivityProfile(profile);
 	}
 
 	function handleFeedback(deltaC: number, label: string) {
+		let changed = true;
 		if (deltaC !== 0) {
-			nudgeSensitivity(deltaC);
+			changed = nudgeSensitivity(deltaC).changed;
 		}
 		const updatedText = formatTempDeltaFromCelsius(
 			$preferences.sensitivity,
 			$preferences.unitSystem,
 			{ signed: true, allowHalf: true }
 		);
-		feedbackNote =
-			deltaC === 0
-				? `Saved — comfort calibration stays at ${updatedText}.`
-				: `Noted (${label}) — sensitivity calibrated to ${updatedText}.`;
+		if (deltaC === 0) {
+			feedbackNote = `Saved — comfort calibration stays at ${updatedText}.`;
+		} else if (!changed) {
+			feedbackNote = `Already at maximum offset (${updatedText}) — adjust individual thresholds in Settings for further tuning.`;
+		} else {
+			feedbackNote = `Noted (${label}) — sensitivity calibrated to ${updatedText}.`;
+		}
 	}
 
 	function formatTemp(celsius: number): string {
@@ -398,7 +466,7 @@
 
 						<div class="flex items-start gap-3.5 py-4 sm:pl-5">
 							<span class="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-								<Icons name="umbrella" size={19} />
+								<Icons name={accessoriesIcon} size={19} />
 							</span>
 							<div class="min-w-0">
 								<p class="text-xs font-medium text-slate-500 dark:text-slate-400">Accessories</p>
@@ -588,6 +656,11 @@
 							</dt>
 							<dd class="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums dark:text-slate-100">
 								{formatWindFromKmh(displayedConditions.windKmh, $preferences.unitSystem)}
+								{#if !inspectedHour && dayRecommendation.effectiveWindKmh >= 24 && dayRecommendation.effectiveWindKmh > displayedConditions.windKmh + 5}
+									<span class="block text-[11px] font-normal text-slate-500 dark:text-slate-400">
+										8h peak {formatWindFromKmh(dayRecommendation.effectiveWindKmh, $preferences.unitSystem)}
+									</span>
+								{/if}
 							</dd>
 						</div>
 
@@ -598,6 +671,11 @@
 							</dt>
 							<dd class="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums dark:text-slate-100">
 								{displayedConditions.precipProb}%
+								{#if !inspectedHour && dayRecommendation.effectivePrecipProb >= $preferences.umbrellaProb && dayRecommendation.effectivePrecipProb > displayedConditions.precipProb}
+									<span class="block text-[11px] font-normal text-slate-500 dark:text-slate-400">
+										8h peak {dayRecommendation.effectivePrecipProb}%
+									</span>
+								{/if}
 							</dd>
 						</div>
 
@@ -626,7 +704,7 @@
 					<div class="mt-6 border-t border-slate-200/80 pt-5 dark:border-slate-800">
 						<div class="flex items-center justify-between gap-2 text-xs">
 							<span class="font-semibold text-slate-800 dark:text-slate-200">
-								UTCI Comfort Band
+								Felt Temp Comfort Band
 							</span>
 							<span class="font-medium text-[#0F62FE] dark:text-[#60A5FA]">
 								{activeOutfit.thermalBand.label}

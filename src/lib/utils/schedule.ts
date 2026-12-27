@@ -1,6 +1,8 @@
-import type { WeatherData } from './weather';
+import { getDateKeyForUtcOffset, type WeatherData } from './weather';
 import { getRecommendation, type RecommendationPreferences } from './recommendation';
 import { displayTempFromCelsius } from './utci';
+import { isSameCity } from './city-match';
+import type { Preferences } from './preferences-model';
 
 export interface ScheduledOutfitNotification {
 	id: number;
@@ -39,6 +41,10 @@ function formatDateKey(year: number, month: number, day: number): string {
 	const mm = String(dt.getMonth() + 1).padStart(2, '0');
 	const dd = String(dt.getDate()).padStart(2, '0');
 	return `${yyyy}-${mm}-${dd}`;
+}
+
+export function formatLocalDateKey(date: Date): string {
+	return formatDateKey(date.getFullYear(), date.getMonth() + 1, date.getDate());
 }
 
 /**
@@ -94,7 +100,6 @@ export function buildDayWeatherSlice(
 			...weather.current,
 			time: weather.hourly.time[morningIdx],
 			temp: weather.hourly.temp[morningIdx],
-			feelsLike: weather.hourly.feelsLike[morningIdx],
 			utci: weather.hourly.utci[morningIdx],
 			humidity: weather.hourly.humidity[morningIdx] ?? weather.current.humidity,
 			windSpeed: weather.hourly.windSpeed[morningIdx] ?? weather.current.windSpeed,
@@ -107,8 +112,6 @@ export function buildDayWeatherSlice(
 					precipProbMax: matchingDaily.precipProbMax,
 					tempMax: matchingDaily.tempMax,
 					tempMin: matchingDaily.tempMin,
-					feelsLikeMax: matchingDaily.feelsLikeMax,
-					feelsLikeMin: matchingDaily.feelsLikeMin,
 					uvMax: matchingDaily.uvMax
 				}
 			: {
@@ -118,7 +121,6 @@ export function buildDayWeatherSlice(
 		hourly: {
 			time: activeIndices.map((i) => weather.hourly.time[i]),
 			temp: activeIndices.map((i) => weather.hourly.temp[i]),
-			feelsLike: activeIndices.map((i) => weather.hourly.feelsLike[i]),
 			utci: activeIndices.map((i) => weather.hourly.utci[i]),
 			humidity: activeIndices.map((i) => weather.hourly.humidity[i]),
 			windSpeed: activeIndices.map((i) => weather.hourly.windSpeed[i]),
@@ -131,18 +133,19 @@ export function buildDayWeatherSlice(
 }
 
 /**
- * Returns the last calendar date covered by Capacitor local notifications (including
- * the Day-15 refresh reminder) so Android WorkManager takes over cleanly on Day 16+
- * without firing duplicate Day-15 alerts.
+ * Returns the last device-local calendar date (YYYY-MM-DD) covered by Capacitor local
+ * notifications (including the Day-15 refresh reminder) so Android WorkManager compares
+ * dates in the exact same device timezone and takes over cleanly on Day 16+.
  */
 export function getCoveredUntilDate(scheduleItems: ScheduledOutfitNotification[]): string {
 	if (scheduleItems.length === 0) return '';
-	return scheduleItems[scheduleItems.length - 1].dateStr;
+	return formatLocalDateKey(scheduleItems[scheduleItems.length - 1].scheduledAt);
 }
 
 /**
  * Builds up to 14 days of forecast-aligned daily outfit notifications plus a Day-15
- * renewal reminder, matching the forecast payload's calendar dates to avoid timezone drift.
+ * renewal reminder, aligning against the city's LIVE calendar date (via `utcOffsetSeconds`)
+ * so cached forecasts never shift yesterday's weather onto today.
  */
 export function buildDailyNotificationSchedule(
 	weather: WeatherData,
@@ -157,16 +160,18 @@ export function buildDailyNotificationSchedule(
 	const unitSym = prefs.unitSystem === 'metric' ? '°C' : '°F';
 	const locSuffix = locationName ? ` · ${locationName}` : '';
 
-	const forecastDays = weather.dailyDays.slice(0, FORECAST_NOTIFICATION_HORIZON_DAYS);
-	const baseDateStr = weather.currentDate || forecastDays[0]?.date;
+	const liveCityToday = getDateKeyForUtcOffset(weather.utcOffsetSeconds, now);
+	const forecastDays = weather.dailyDays
+		.filter((day) => diffCalendarDays(liveCityToday, day.date) >= 0)
+		.slice(0, FORECAST_NOTIFICATION_HORIZON_DAYS);
 
 	for (let i = 0; i < forecastDays.length; i++) {
 		const day = forecastDays[i];
 		const parts = parseIsoDateParts(day.date);
 		if (!parts) continue;
 
-		// Schedule at the user's chosen local clock time on that forecast day
-		const relativeOffset = baseDateStr ? diffCalendarDays(baseDateStr, day.date) : i;
+		// Schedule at the user's chosen local clock time on the corresponding upcoming day
+		const relativeOffset = diffCalendarDays(liveCityToday, day.date);
 		if (relativeOffset < 0) continue;
 
 		const scheduledAt = new Date(
@@ -191,7 +196,7 @@ export function buildDailyNotificationSchedule(
 				? "Today's Outfit"
 				: relativeOffset === 1
 					? "Tomorrow's Outfit"
-					: `${scheduledAt.toLocaleDateString('en-US', { weekday: 'short' })} Outfit`;
+					: `${scheduledAt.toLocaleDateString(undefined, { weekday: 'short' })} Outfit`;
 
 		const minDisp = displayTempFromCelsius(daySlice.daily.tempMin, prefs.unitSystem);
 		const maxDisp = displayTempFromCelsius(daySlice.daily.tempMax, prefs.unitSystem);
@@ -222,11 +227,7 @@ export function buildDailyNotificationSchedule(
 		const lastParts = parseIsoDateParts(lastItem.dateStr);
 		const reminderDateStr = lastParts
 			? formatDateKey(lastParts.year, lastParts.month, lastParts.day + 1)
-			: formatDateKey(
-					reminderDate.getFullYear(),
-					reminderDate.getMonth() + 1,
-					reminderDate.getDate()
-				);
+			: formatLocalDateKey(reminderDate);
 
 		results.push({
 			id: REFRESH_REMINDER_ID,
@@ -239,4 +240,44 @@ export function buildDailyNotificationSchedule(
 	}
 
 	return results;
+}
+
+/**
+ * Pure guard verifying whether a weather payload is eligible to drive scheduled alarms
+ * for the target city (must match coordinates and never be a fabricated seasonal estimate).
+ */
+export function isSchedulableForecastForLocation(
+	forecast: WeatherData | null,
+	loc: { lat: number | null; lon: number | null }
+): forecast is WeatherData {
+	if (!forecast || forecast.isOfflineFallback) return false;
+	return isSameCity(forecast, loc);
+}
+
+export function buildScheduleSignature(
+	prefs: Preferences,
+	lat: number | null,
+	lon: number | null,
+	name: string | null,
+	fetchedAt: string | null,
+	exactAlarmState: 'granted' | 'denied' | 'unknown' = 'unknown'
+): string {
+	return JSON.stringify([
+		prefs.notificationsEnabled,
+		prefs.notificationTime,
+		prefs.unitSystem,
+		prefs.sensitivity,
+		prefs.activityProfile,
+		prefs.shortsTemp,
+		prefs.sweaterTemp,
+		prefs.jacketTemp,
+		prefs.heavyJacketTemp,
+		prefs.accessoriesTemp,
+		prefs.umbrellaProb,
+		lat !== null ? lat.toFixed(3) : null,
+		lon !== null ? lon.toFixed(3) : null,
+		name,
+		fetchedAt,
+		exactAlarmState
+	]);
 }

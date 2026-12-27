@@ -1,13 +1,14 @@
 <script lang="ts">
 	import '../app.css';
 	import favicon from '$lib/assets/favicon.svg';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { base } from '$app/paths';
 	import { onMount } from 'svelte';
 	import { Capacitor } from '@capacitor/core';
 	import { pwaInfo } from 'virtual:pwa-info';
 	import { location } from '$lib/stores/location';
 	import { initWeatherLifecycle } from '$lib/stores/weather';
+	import { initPwaInstallLifecycle } from '$lib/stores/pwa';
 	import { initNotificationLifecycle } from '$lib/utils/notifications';
 	import Icons from '$lib/components/Icons.svelte';
 	import LocationSheet from '$lib/components/LocationSheet.svelte';
@@ -18,7 +19,7 @@
 	let locationSheetOpen = $state(false);
 	let isOnline = $state(true);
 
-	let pathname = $derived($page.url.pathname);
+	let pathname = $derived(page.url.pathname);
 	let webManifestLink = $derived(pwaInfo ? pwaInfo.webManifest.linkTag : '');
 
 	function isHome(path: string): boolean {
@@ -40,8 +41,9 @@
 		window.addEventListener('online', onOnline);
 		window.addEventListener('offline', onOffline);
 
-		// Explicit boot coordination: single weather fetch + passive notification sync
+		// Explicit boot coordination: PWA prompt capture + weather fetch + passive notification sync
 		// (never prompts for notification permission on cold launch).
+		initPwaInstallLifecycle();
 		initWeatherLifecycle();
 		initNotificationLifecycle();
 

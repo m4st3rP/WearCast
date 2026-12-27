@@ -1,62 +1,62 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { Capacitor } from '@capacitor/core';
+	import { tick } from 'svelte';
+	import { pwaInstall, triggerPwaInstall } from '$lib/stores/pwa';
 
-	interface BeforeInstallPromptEvent extends Event {
-		prompt: () => Promise<void>;
-		userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+	let showIOSGuide = $state(false);
+	let dialogEl = $state<HTMLDivElement | null>(null);
+	let closeButtonEl = $state<HTMLButtonElement | null>(null);
+	let previousFocus: HTMLElement | null = null;
+
+	function closeGuide() {
+		showIOSGuide = false;
 	}
 
-	let deferredPrompt = $state<BeforeInstallPromptEvent | null>(null);
-	let isInstalled = $state(false);
-	let isIOS = $state(false);
-	let showIOSGuide = $state(false);
-	let isNative = $state(false);
-
-	onMount(() => {
-		isNative = Capacitor.isNativePlatform();
-		if (isNative) return;
-
-		const standalone =
-			window.matchMedia('(display-mode: standalone)').matches ||
-			(window.navigator as Navigator & { standalone?: boolean }).standalone === true;
-		isInstalled = standalone;
-
-		const ua = window.navigator.userAgent.toLowerCase();
-		isIOS = /iphone|ipad|ipod/.test(ua);
-
-		const handleBeforeInstall = (e: Event) => {
+	function handleKeydown(e: KeyboardEvent) {
+		if (!showIOSGuide) return;
+		if (e.key === 'Escape') {
 			e.preventDefault();
-			deferredPrompt = e as BeforeInstallPromptEvent;
-		};
-
-		const handleAppInstalled = () => {
-			isInstalled = true;
-			deferredPrompt = null;
-		};
-
-		window.addEventListener('beforeinstallprompt', handleBeforeInstall);
-		window.addEventListener('appinstalled', handleAppInstalled);
-
-		return () => {
-			window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
-			window.removeEventListener('appinstalled', handleAppInstalled);
-		};
-	});
-
-	async function handleInstall() {
-		if (!deferredPrompt) return;
-		await deferredPrompt.prompt();
-		const { outcome } = await deferredPrompt.userChoice;
-		if (outcome === 'accepted') {
-			isInstalled = true;
-			deferredPrompt = null;
+			closeGuide();
+			return;
+		}
+		if (e.key === 'Tab' && dialogEl) {
+			const focusables = Array.from(
+				dialogEl.querySelectorAll<HTMLElement>(
+					'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+				)
+			);
+			if (focusables.length === 0) return;
+			const first = focusables[0];
+			const last = focusables[focusables.length - 1];
+			if (e.shiftKey && document.activeElement === first) {
+				e.preventDefault();
+				last.focus();
+			} else if (!e.shiftKey && document.activeElement === last) {
+				e.preventDefault();
+				first.focus();
+			}
 		}
 	}
+
+	$effect(() => {
+		if (showIOSGuide) {
+			previousFocus = document.activeElement as HTMLElement | null;
+			const prevOverflow = document.body.style.overflow;
+			document.body.style.overflow = 'hidden';
+			tick().then(() => {
+				closeButtonEl?.focus();
+			});
+			return () => {
+				document.body.style.overflow = prevOverflow;
+				previousFocus?.focus?.();
+			};
+		}
+	});
 </script>
 
-{#if !isNative && !isInstalled}
-	{#if deferredPrompt}
+<svelte:window onkeydown={handleKeydown} />
+
+{#if !$pwaInstall.isNative && !$pwaInstall.isInstalled}
+	{#if $pwaInstall.deferredPrompt}
 		<div class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4 dark:border-slate-800">
 			<div>
 				<span class="block text-sm font-medium text-slate-800 dark:text-slate-200">
@@ -68,13 +68,13 @@
 			</div>
 			<button
 				type="button"
-				onclick={handleInstall}
+				onclick={triggerPwaInstall}
 				class="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-[#0F62FE] px-4 py-2 text-xs font-semibold whitespace-nowrap text-white transition-colors hover:bg-[#0043CE] dark:bg-[#2563EB] dark:hover:bg-[#3B82F6]"
 			>
 				Install App
 			</button>
 		</div>
-	{:else if isIOS}
+	{:else if $pwaInstall.isIOS}
 		<div class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4 dark:border-slate-800">
 			<div>
 				<span class="block text-sm font-medium text-slate-800 dark:text-slate-200">
@@ -100,7 +100,18 @@
 				aria-modal="true"
 				aria-labelledby="ios-install-title"
 			>
-				<div class="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-[#151B23]">
+				<button
+					type="button"
+					aria-label="Close iOS installation guide"
+					tabindex="-1"
+					onclick={closeGuide}
+					class="fixed inset-0 cursor-default bg-transparent"
+				></button>
+
+				<div
+					bind:this={dialogEl}
+					class="relative z-10 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-[#151B23]"
+				>
 					<h3 id="ios-install-title" class="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
 						Install on iPhone or iPad
 					</h3>
@@ -110,8 +121,9 @@
 						<li>Tap <strong>Add</strong> to launch WearCast like a native app.</li>
 					</ol>
 					<button
+						bind:this={closeButtonEl}
 						type="button"
-						onclick={() => (showIOSGuide = false)}
+						onclick={closeGuide}
 						class="mt-5 min-h-[44px] w-full rounded-xl bg-slate-900 py-2 text-sm font-semibold text-white transition-colors hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
 					>
 						Got it

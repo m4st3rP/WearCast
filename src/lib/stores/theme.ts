@@ -1,4 +1,4 @@
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { browser } from '$app/environment';
 
 export type Theme = 'light' | 'dark' | 'system';
@@ -45,8 +45,7 @@ if (browser) {
 	if (typeof window.matchMedia === 'function') {
 		const media = window.matchMedia('(prefers-color-scheme: dark)');
 		media.addEventListener('change', (e) => {
-			const currentTheme = readStoredTheme();
-			if (currentTheme === 'system') {
+			if (get(theme) === 'system') {
 				if (e.matches) {
 					document.documentElement.classList.add('dark');
 				} else {

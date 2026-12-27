@@ -1,7 +1,21 @@
 import { writable, get } from 'svelte/store';
 import { browser } from '$app/environment';
 import { location } from './location';
+import { isSameCity, makeCityKey } from '../utils/city-match';
 import { buildFallbackWeather, fetchWeather, type WeatherData } from '../utils/weather';
+import {
+	findCachedCityWeather,
+	upsertCachedCityEntry,
+	WEATHER_MAX_OFFLINE_AGE_MS,
+	type CachedCityEntry
+} from '../utils/weather-cache';
+
+export {
+	findCachedCityWeather,
+	upsertCachedCityEntry,
+	WEATHER_MAX_OFFLINE_AGE_MS,
+	type CachedCityEntry
+};
 
 export interface WeatherState {
 	data: WeatherData | null;
@@ -10,22 +24,8 @@ export interface WeatherState {
 	lastUpdated: string | null;
 }
 
-const CACHE_KEY = 'wearcast-weather-cache-v3';
-const MAX_CACHED_CITIES = 6;
+const CACHE_KEY = 'wearcast-weather-cache-v4';
 export const WEATHER_STALE_MS = 30 * 60 * 1000; // 30 minutes
-export const WEATHER_MAX_OFFLINE_AGE_MS = 48 * 60 * 60 * 1000; // 48 hours
-
-interface CachedCityEntry {
-	key: string;
-	lat: number;
-	lon: number;
-	savedAt: number;
-	data: WeatherData;
-}
-
-function makeCityKey(lat: number, lon: number): string {
-	return `${lat.toFixed(2)},${lon.toFixed(2)}`;
-}
 
 function readCacheMap(): CachedCityEntry[] {
 	if (!browser) return [];
@@ -41,7 +41,9 @@ function readCacheMap(): CachedCityEntry[] {
 				typeof entry.lat === 'number' &&
 				typeof entry.lon === 'number' &&
 				typeof entry.savedAt === 'number' &&
-				entry.data?.schemaVersion === 2 &&
+				entry.data?.schemaVersion === 3 &&
+				typeof entry.data?.lat === 'number' &&
+				typeof entry.data?.lon === 'number' &&
 				Array.isArray(entry.data?.hourly?.utci) &&
 				entry.data.hourly.utci.length > 0
 		);
@@ -55,26 +57,13 @@ function readCachedWeather(
 	lon: number,
 	maxAgeMs = WEATHER_MAX_OFFLINE_AGE_MS
 ): WeatherData | null {
-	const entries = readCacheMap();
-	const now = Date.now();
-	const match = entries.find(
-		(e) =>
-			Math.abs(e.lat - lat) < 0.05 &&
-			Math.abs(e.lon - lon) < 0.05 &&
-			now - e.savedAt <= maxAgeMs
-	);
-	return match ? match.data : null;
+	return findCachedCityWeather(readCacheMap(), lat, lon, Date.now(), maxAgeMs);
 }
 
 function writeCachedWeather(lat: number, lon: number, data: WeatherData) {
 	if (!browser) return;
 	try {
-		const key = makeCityKey(lat, lon);
-		const existing = readCacheMap().filter((e) => e.key !== key);
-		const updated: CachedCityEntry[] = [
-			{ key, lat, lon, savedAt: Date.now(), data },
-			...existing
-		].slice(0, MAX_CACHED_CITIES);
+		const updated = upsertCachedCityEntry(readCacheMap(), lat, lon, data);
 		window.localStorage.setItem(CACHE_KEY, JSON.stringify(updated));
 	} catch {
 		// Ignore quota errors
@@ -104,9 +93,16 @@ export async function updateWeather(options: { force?: boolean } = {}) {
 
 	const cached = readCachedWeather(loc.lat, loc.lon);
 	const currentData = get(weather).data;
+	const currentMatchesCity = currentData !== null && isSameCity(currentData, loc);
 
 	// Skip redundant network calls when fresh data for this exact city is already loaded
-	if (!options.force && cached && currentData?.fetchedAt === cached.fetchedAt && isWeatherFresh(cached)) {
+	if (
+		!options.force &&
+		cached &&
+		currentMatchesCity &&
+		currentData.fetchedAt === cached.fetchedAt &&
+		isWeatherFresh(cached)
+	) {
 		return;
 	}
 
@@ -117,12 +113,14 @@ export async function updateWeather(options: { force?: boolean } = {}) {
 	const controller = new AbortController();
 	activeController = controller;
 
-	weather.update((w) => ({
-		data: cached ?? w.data,
+	// Never show another city's weather under the newly selected city's header while loading
+	const loadingData = cached ?? (currentMatchesCity ? currentData : null);
+	weather.set({
+		data: loadingData,
 		loading: true,
 		error: null,
-		lastUpdated: cached?.fetchedAt ?? w.lastUpdated
-	}));
+		lastUpdated: loadingData?.fetchedAt ?? null
+	});
 
 	try {
 		const data = await fetchWeather(loc.lat, loc.lon, controller.signal);
@@ -166,8 +164,8 @@ export async function updateWeather(options: { force?: boolean } = {}) {
  */
 export function loadSeasonalOfflineEstimate() {
 	const loc = get(location);
-	if (loc.lat === null) return;
-	const estimate = buildFallbackWeather(loc.lat);
+	if (loc.lat === null || loc.lon === null) return;
+	const estimate = buildFallbackWeather(loc.lat, new Date(), loc.lon);
 	weather.set({
 		data: estimate,
 		loading: false,
@@ -189,7 +187,7 @@ export function initWeatherLifecycle() {
 	let lastCoordsKey = '';
 	location.subscribe((loc) => {
 		if (loc.lat !== null && loc.lon !== null) {
-			const coordsKey = `${loc.lat.toFixed(3)},${loc.lon.toFixed(3)}`;
+			const coordsKey = makeCityKey(loc.lat, loc.lon);
 			if (coordsKey !== lastCoordsKey) {
 				lastCoordsKey = coordsKey;
 				updateWeather({ force: true });
