@@ -1,10 +1,13 @@
 import type { WeatherData } from './weather';
 import {
+	classifyPrecipKind,
 	formatTempDeltaFromCelsius,
 	formatTempFromCelsius,
 	formatWindFromKmh,
 	getThermalBand,
+	getWeatherCodeInfo,
 	round1,
+	type PrecipKind,
 	type ThermalBand,
 	type UnitSystem
 } from './utci';
@@ -55,8 +58,13 @@ export interface OutfitSnapshot {
 	comfortPositionPct: number;
 	nextTierHint: string;
 	isRaining: boolean;
+	isSnowing: boolean;
+	isFreezingPrecip: boolean;
+	isHeavyPrecip: boolean;
 	isWindy: boolean;
+	isUmbrellaUnsafeWind: boolean;
 	isHighUv: boolean;
+	precipKind: PrecipKind;
 }
 
 export interface DayPhaseOutfit {
@@ -69,6 +77,7 @@ export interface DayPhaseOutfit {
 	tops: string;
 	bottoms: string;
 	isRaining: boolean;
+	isSnowing: boolean;
 }
 
 export interface Recommendation extends OutfitSnapshot {
@@ -78,6 +87,7 @@ export interface Recommendation extends OutfitSnapshot {
 	advisories: string[];
 	representativeUtciC: number;
 	effectivePrecipProb: number;
+	effectivePrecipMm: number;
 	effectiveWindKmh: number;
 }
 
@@ -86,6 +96,9 @@ export const ACTIVITY_METABOLIC_SHIFT_C: Record<ActivityProfile, number> = {
 	commute: 2.0,
 	active: 5.5
 };
+
+export const UMBRELLA_UNSAFE_WIND_KMH = 35;
+export const HEAVY_PRECIP_MM_PER_HOUR = 4.0;
 
 /**
  * Maps perceived UTCI (°C) onto a 0..100 scale spanning -10°C (Freezing) to +32°C (Hot)
@@ -119,7 +132,6 @@ function buildNextTierHint(
 
 	const candidates: Array<{ delta: number; direction: 'warmer' | 'cooler'; target: string }> = [];
 
-	// Top-layer transitions
 	if (perceivedUtciC <= heavy) {
 		const warmerTarget =
 			jacket > heavy ? 'Light Jacket' : sweater > heavy ? 'Sweater / Hoodie' : 'T-Shirt';
@@ -166,7 +178,6 @@ function buildNextTierHint(
 		});
 	}
 
-	// Bottoms transitions
 	if (perceivedUtciC < shorts) {
 		candidates.push({
 			delta: Math.max(0.1, shorts - perceivedUtciC),
@@ -188,8 +199,23 @@ function buildNextTierHint(
 }
 
 /**
+ * Resolves the dominant precipitation type across a list of WMO weather codes.
+ * Freezing rain/drizzle takes highest hazard priority, followed by snow, then rain.
+ */
+export function resolveDominantPrecipKind(weatherCodes: number[]): PrecipKind {
+	let dominant: PrecipKind = 'none';
+	for (const code of weatherCodes) {
+		const kind = classifyPrecipKind(code);
+		if (kind === 'freezing') return 'freezing';
+		if (kind === 'snow') dominant = 'snow';
+		else if (kind === 'rain' && dominant === 'none') dominant = 'rain';
+	}
+	return dominant;
+}
+
+/**
  * Pure SI UTCI outfit recommendation for a single point in time.
- * Inputs: utci (°C), precipProb (%), windSpeed (km/h), uvIndex.
+ * Inputs: utci (°C), precipProb (%), windSpeed (km/h), uvIndex, weatherCode (WMO), precipMm (mm/h).
  */
 export function getPointRecommendation(
 	input: {
@@ -197,6 +223,9 @@ export function getPointRecommendation(
 		precipProb: number; // %
 		windSpeed?: number; // km/h
 		uvIndex?: number;
+		weatherCode?: number;
+		precipMm?: number; // mm/h
+		precipKindOverride?: PrecipKind;
 	},
 	prefs: RecommendationPreferences,
 	activityOverride?: ActivityProfile
@@ -205,6 +234,9 @@ export function getPointRecommendation(
 	const utciC = input.utci;
 	const windKmh = input.windSpeed ?? 0;
 	const uvIndex = input.uvIndex ?? 0;
+	const precipMm = input.precipMm ?? 0;
+	const codeInfo =
+		input.weatherCode !== undefined ? getWeatherCodeInfo(input.weatherCode, true) : null;
 
 	const shortsTempC = prefs.shortsTemp;
 	const sweaterTempC = prefs.sweaterTemp;
@@ -212,40 +244,69 @@ export function getPointRecommendation(
 	const heavyJacketTempC = prefs.heavyJacketTemp;
 	const accessoriesTempC = prefs.accessoriesTemp;
 
-	// Positive sensitivity means the user feels colder (subtracts from UTCI);
-	// higher activity generates metabolic warmth (adds to effective UTCI).
 	const metabolicShift = ACTIVITY_METABOLIC_SHIFT_C[activity] ?? 0;
 	const perceivedUtciC = round1(utciC - (prefs.sensitivity || 0) + metabolicShift);
 
-	const isRaining = input.precipProb >= prefs.umbrellaProb;
+	const codePrecipKind = input.precipKindOverride ?? codeInfo?.precipKind ?? 'none';
+	const hasMeaningfulPrecip =
+		input.precipProb >= prefs.umbrellaProb || precipMm >= 0.4 || codePrecipKind !== 'none';
+
+	const isFreezingPrecip = hasMeaningfulPrecip && codePrecipKind === 'freezing';
+	const isSnowing = hasMeaningfulPrecip && codePrecipKind === 'snow';
+	const isLiquidRain = hasMeaningfulPrecip && !isSnowing && !isFreezingPrecip;
+	const isPrecip = isLiquidRain || isSnowing || isFreezingPrecip;
+	const isHeavyPrecip =
+		isPrecip && (precipMm >= HEAVY_PRECIP_MM_PER_HOUR || Boolean(codeInfo?.isHeavyPrecip));
+
 	const isWindy = windKmh >= 24;
+	const isUmbrellaUnsafeWind = windKmh >= UMBRELLA_UNSAFE_WIND_KMH;
 	const isHighUv = uvIndex >= 5;
 
 	// Bottoms selection
-	const wearShorts = perceivedUtciC >= shortsTempC;
+	const wearShorts = perceivedUtciC >= shortsTempC && !isSnowing && !isFreezingPrecip;
 	let bottoms = wearShorts ? 'Shorts' : 'Long Pants';
 	const bottomIcon: GarmentIconKind = wearShorts ? 'shorts' : 'pants';
 
-	if (!wearShorts && perceivedUtciC <= heavyJacketTempC - 6) {
+	if (!wearShorts && (perceivedUtciC <= heavyJacketTempC - 6 || (isSnowing && perceivedUtciC <= 0))) {
 		bottoms = 'Insulated / Lined Pants';
+	} else if (!wearShorts && isHeavyPrecip && isLiquidRain) {
+		bottoms = 'Water-Resistant Pants';
 	}
 
-	// Tops & outer shell strictly driven by effective UTCI thresholds + weather modifiers
+	// Tops & outer shell driven by effective UTCI thresholds + weather modifiers
 	let tops = 'T-Shirt';
 	let baseLayer = 'T-Shirt';
 	let outerLayer = 'No outer layer needed';
 	let topIcon: GarmentIconKind = 'tshirt';
 
-	if (perceivedUtciC <= heavyJacketTempC) {
-		baseLayer = 'Warm Sweater';
-		tops = isRaining ? 'Sweater & Insulated Waterproof Coat' : 'Sweater & Heavy Winter Coat';
-		outerLayer = isRaining ? 'Insulated Waterproof Coat' : 'Heavy Winter Coat';
-		topIcon = 'heavy-jacket';
+	const needsHoodedShell = isPrecip && (isUmbrellaUnsafeWind || isHeavyPrecip);
+
+	if (perceivedUtciC <= heavyJacketTempC || isSnowing || isFreezingPrecip) {
+		if (perceivedUtciC <= heavyJacketTempC) {
+			baseLayer = 'Warm Sweater';
+			tops = isPrecip ? 'Sweater & Insulated Waterproof Coat' : 'Sweater & Heavy Winter Coat';
+			outerLayer = isPrecip ? 'Insulated Waterproof Coat' : 'Heavy Winter Coat';
+			topIcon = 'heavy-jacket';
+		} else {
+			// Wet snow / sleet slightly above heavyJacketTemp
+			baseLayer = activity === 'active' ? 'Thermal Long Sleeve' : 'Warm Sweater';
+			tops = 'Sweater & Insulated Waterproof Coat';
+			outerLayer = 'Insulated Waterproof Shell';
+			topIcon = 'heavy-jacket';
+		}
 	} else if (perceivedUtciC <= jacketTempC) {
-		if (isRaining) {
+		if (isPrecip) {
 			baseLayer = activity === 'active' ? 'Breathable Long Sleeve' : 'Sweater / Mid-layer';
-			tops = activity === 'active' ? 'Long Sleeve & Rain Shell' : 'Sweater & Rain Jacket';
-			outerLayer = 'Waterproof Rain Shell';
+			if (needsHoodedShell) {
+				tops =
+					activity === 'active'
+						? 'Long Sleeve & Hooded Waterproof Shell'
+						: 'Sweater & Hooded Waterproof Shell';
+				outerLayer = 'Hooded Waterproof Shell';
+			} else {
+				tops = activity === 'active' ? 'Long Sleeve & Rain Shell' : 'Sweater & Rain Jacket';
+				outerLayer = 'Waterproof Rain Shell';
+			}
 			topIcon = 'rain-jacket';
 		} else if (isWindy || activity === 'active') {
 			baseLayer = activity === 'active' ? 'Breathable Long Sleeve' : 'Sweater / Mid-layer';
@@ -259,10 +320,10 @@ export function getPointRecommendation(
 			topIcon = 'light-jacket';
 		}
 	} else if (perceivedUtciC <= sweaterTempC) {
-		if (isRaining) {
+		if (isPrecip) {
 			baseLayer = 'T-Shirt';
-			tops = 'T-Shirt & Rain Jacket';
-			outerLayer = 'Breathable Rain Shell';
+			tops = needsHoodedShell ? 'T-Shirt & Hooded Waterproof Shell' : 'T-Shirt & Rain Jacket';
+			outerLayer = needsHoodedShell ? 'Hooded Waterproof Shell' : 'Breathable Rain Shell';
 			topIcon = 'rain-jacket';
 		} else if (isWindy) {
 			baseLayer = 'Long Sleeve';
@@ -276,10 +337,12 @@ export function getPointRecommendation(
 			topIcon = 'sweater';
 		}
 	} else {
-		if (isRaining) {
+		if (isPrecip) {
 			baseLayer = activity === 'active' ? 'Moisture-Wicking Tee' : 'T-Shirt';
-			tops = 'T-Shirt & Light Rain Shell';
-			outerLayer = 'Packable Rain Shell';
+			tops = needsHoodedShell
+				? 'T-Shirt & Hooded Waterproof Shell'
+				: 'T-Shirt & Light Rain Shell';
+			outerLayer = needsHoodedShell ? 'Hooded Waterproof Shell' : 'Packable Rain Shell';
 			topIcon = 'rain-jacket';
 		} else {
 			baseLayer = activity === 'active' ? 'Moisture-Wicking Tee' : 'T-Shirt';
@@ -291,9 +354,15 @@ export function getPointRecommendation(
 
 	// Footwear guidance
 	let footwear = 'Everyday Sneakers';
-	if (perceivedUtciC <= heavyJacketTempC - 2) {
+	if (isFreezingPrecip) {
+		footwear = 'High-Traction Waterproof Boots';
+	} else if (isSnowing) {
+		footwear = 'Waterproof Snow / Traction Boots';
+	} else if (perceivedUtciC <= heavyJacketTempC - 2) {
 		footwear = 'Insulated Boots & Warm Socks';
-	} else if (isRaining) {
+	} else if (isHeavyPrecip) {
+		footwear = 'Waterproof Boots';
+	} else if (isLiquidRain) {
 		footwear = 'Waterproof Shoes or Boots';
 	} else if (activity === 'active') {
 		footwear = 'Breathable Running Shoes';
@@ -301,19 +370,19 @@ export function getPointRecommendation(
 		footwear = 'Light Breathable Sneakers or Sandals';
 	}
 
-	// Accessories
+	// Accessories (skip umbrella in snow, freezing rain, or umbrella-inverting wind gusts)
 	const accessories: string[] = [];
-	if (perceivedUtciC <= accessoriesTempC) {
+	if (perceivedUtciC <= accessoriesTempC || isSnowing || isFreezingPrecip) {
 		accessories.push('Warm Gloves', 'Beanie / Knit Hat');
 		if (perceivedUtciC <= accessoriesTempC - 4) {
 			accessories.push('Scarf or Neck Gaiter');
 		}
 	}
 
-	if (isRaining) {
+	if (isLiquidRain && !isUmbrellaUnsafeWind) {
 		accessories.push('Compact Umbrella');
 	}
-	if (isHighUv && !isRaining) {
+	if (isHighUv && !isPrecip) {
 		accessories.push('Sunglasses & SPF');
 	}
 
@@ -340,9 +409,14 @@ export function getPointRecommendation(
 			},
 			prefs.unitSystem
 		),
-		isRaining,
+		isRaining: isLiquidRain,
+		isSnowing,
+		isFreezingPrecip,
+		isHeavyPrecip,
 		isWindy,
-		isHighUv
+		isUmbrellaUnsafeWind,
+		isHighUv,
+		precipKind: isFreezingPrecip ? 'freezing' : isSnowing ? 'snow' : isLiquidRain ? 'rain' : 'none'
 	};
 }
 
@@ -388,7 +462,7 @@ export function computeRepresentativeDayUtci(hourlyUtciC: number[]): number {
 
 /**
  * Computes the full outfit recommendation across a weather forecast window,
- * including strictly chronological phases, unified wind/precip/UV scoping, and
+ * including strictly chronological phases, unified wind/precip/snow/UV scoping, and
  * coherent layering advice.
  */
 export function getRecommendation(
@@ -405,7 +479,9 @@ export function getRecommendation(
 				utci: weather.current.utci,
 				precipProb: weather.daily.precipProbMax,
 				windSpeed: weather.current.windSpeed,
-				uvIndex: weather.current.isDay ? weather.current.uvIndex : 0
+				uvIndex: weather.current.isDay ? weather.current.uvIndex : 0,
+				weatherCode: weather.current.weatherCode,
+				precipMm: weather.current.precipitation
 			},
 			prefs,
 			activityOverride
@@ -414,6 +490,7 @@ export function getRecommendation(
 			...fallback,
 			representativeUtciC: weather.current.utci,
 			effectivePrecipProb: weather.daily.precipProbMax,
+			effectivePrecipMm: weather.current.precipitation ?? 0,
 			effectiveWindKmh: weather.current.windSpeed,
 			summary: `${fallback.tops} with ${fallback.bottoms.toLowerCase()}.`,
 			layeringAdvice: null,
@@ -424,17 +501,31 @@ export function getRecommendation(
 
 	const startDateStr = weather.currentDate || getDateFromIso(hourly.time[0]);
 
-	// Scope precip, wind, and UV consistently to the same lookahead horizon
+	// Scope precip, wind, weatherCode, and UV consistently to the same lookahead horizon
 	const nearTermEnd = mode === 'current' ? Math.min(hourly.time.length, 8) : hourly.time.length;
 	const activePrecipSlice = hourly.precipProb.slice(0, nearTermEnd);
+	const activePrecipMmSlice = (hourly.precipitation ?? []).slice(0, nearTermEnd);
 	const activeWindSlice = hourly.windSpeed.slice(0, nearTermEnd);
+	const activeCodeSlice = hourly.weatherCode.slice(0, nearTermEnd);
 
 	const effectivePrecip =
 		activePrecipSlice.length > 0 ? Math.max(...activePrecipSlice) : weather.daily.precipProbMax;
+	const effectivePrecipMm =
+		activePrecipMmSlice.length > 0
+			? round1(Math.max(mode === 'current' ? (weather.current.precipitation ?? 0) : 0, ...activePrecipMmSlice))
+			: round1(weather.current.precipitation ?? 0);
 	const effectiveWind =
 		activeWindSlice.length > 0
 			? Math.max(mode === 'current' ? weather.current.windSpeed : 0, ...activeWindSlice)
 			: weather.current.windSpeed;
+
+	const codesToInspect =
+		mode === 'current' ? [weather.current.weatherCode, ...activeCodeSlice] : activeCodeSlice;
+	const dominantPrecipKind = resolveDominantPrecipKind(codesToInspect);
+	const hasHeavyCode = codesToInspect.some((code) => getWeatherCodeInfo(code, true).isHeavyPrecip);
+	const representativeCode = hasHeavyCode
+		? (codesToInspect.find((c) => getWeatherCodeInfo(c, true).isHeavyPrecip) ?? weather.current.weatherCode)
+		: weather.current.weatherCode;
 
 	// UV applies only during daylight hours within the same lookahead window & relevant day
 	let effectiveUv = 0;
@@ -454,7 +545,10 @@ export function getRecommendation(
 			utci: representativeUtciC,
 			precipProb: effectivePrecip,
 			windSpeed: effectiveWind,
-			uvIndex: effectiveUv
+			uvIndex: effectiveUv,
+			weatherCode: representativeCode,
+			precipMm: effectivePrecipMm,
+			precipKindOverride: dominantPrecipKind !== 'none' ? dominantPrecipKind : undefined
 		},
 		prefs,
 		activityOverride
@@ -475,9 +569,6 @@ export function getRecommendation(
 		const hour = getHourFromIso(t);
 		const meta = classifyHourPhase(hour);
 
-		// In 'day' mode skip pre-dawn overnight hours; in 'current' mode keep the full
-		// initial overnight block if the window begins overnight, but skip later overnight
-		// hours after daytime/evening buckets.
 		if (meta.kind === 'overnight' && (mode === 'day' || seenNonOvernightBucket)) {
 			continue;
 		}
@@ -500,13 +591,27 @@ export function getRecommendation(
 		const avgUtci =
 			bucket.indices.reduce((sum, i) => sum + hourly.utci[i], 0) / bucket.indices.length;
 		const bucketPrecip = Math.max(...bucket.indices.map((i) => hourly.precipProb[i] ?? 0));
+		const bucketPrecipMm = Math.max(
+			0,
+			...bucket.indices.map((i) => hourly.precipitation?.[i] ?? 0)
+		);
 		const bucketWind = Math.max(...bucket.indices.map((i) => hourly.windSpeed?.[i] ?? 0));
 		const bucketUv = Math.max(
 			0,
 			...bucket.indices.map((i) => (hourly.isDay?.[i] ? (hourly.uvIndex?.[i] ?? 0) : 0))
 		);
+		const bucketCodes = bucket.indices.map((i) => hourly.weatherCode?.[i] ?? 2);
+		const bucketPrecipKind = resolveDominantPrecipKind(bucketCodes);
+
 		const phaseRec = getPointRecommendation(
-			{ utci: avgUtci, precipProb: bucketPrecip, windSpeed: bucketWind, uvIndex: bucketUv },
+			{
+				utci: avgUtci,
+				precipProb: bucketPrecip,
+				windSpeed: bucketWind,
+				uvIndex: bucketUv,
+				precipMm: bucketPrecipMm,
+				precipKindOverride: bucketPrecipKind !== 'none' ? bucketPrecipKind : undefined
+			},
 			prefs,
 			activityOverride
 		);
@@ -522,7 +627,8 @@ export function getRecommendation(
 			precipProb: bucketPrecip,
 			tops: phaseRec.tops,
 			bottoms: phaseRec.bottoms,
-			isRaining: phaseRec.isRaining
+			isRaining: phaseRec.isRaining,
+			isSnowing: phaseRec.isSnowing || phaseRec.isFreezingPrecip
 		});
 	}
 
@@ -540,12 +646,18 @@ export function getRecommendation(
 			const rangeDesc = coolStr === warmStr ? `around ${coolStr}` : `${coolStr} to ${warmStr}`;
 			const warmestIsHeavyCoat = /heavy winter coat|insulated waterproof coat/i.test(warmest.tops);
 
-			if (coolest.tops !== warmest.tops && !warmest.isRaining && !warmestIsHeavyCoat && swingC >= 3) {
+			if (
+				coolest.tops !== warmest.tops &&
+				!warmest.isRaining &&
+				!warmest.isSnowing &&
+				!warmestIsHeavyCoat &&
+				swingC >= 3
+			) {
 				layeringAdvice = `Feels ${coolStr} (${coolest.label.toLowerCase()}) to ${warmStr} (${warmest.label.toLowerCase()}) — layer so you can shed to ${warmest.tops.toLowerCase()}.`;
-			} else if (coolest.tops !== warmest.tops && warmest.isRaining) {
-				layeringAdvice = `Feels ${rangeDesc} — dress in adaptable layers and pack rain gear for ${warmest.label.toLowerCase()}.`;
-			} else if (coolest.isRaining && !warmest.isRaining) {
-				layeringAdvice = `Showers likely in the ${coolest.label.toLowerCase()} (${rangeDesc}) — bring waterproof protection early.`;
+			} else if (coolest.tops !== warmest.tops && (warmest.isRaining || warmest.isSnowing)) {
+				layeringAdvice = `Feels ${rangeDesc} — dress in adaptable layers and pack ${warmest.isSnowing ? 'winter waterproof gear' : 'rain gear'} for ${warmest.label.toLowerCase()}.`;
+			} else if ((coolest.isRaining || coolest.isSnowing) && !warmest.isRaining && !warmest.isSnowing) {
+				layeringAdvice = `${coolest.isSnowing ? 'Snow' : 'Showers'} likely in the ${coolest.label.toLowerCase()} (${rangeDesc}) — bring waterproof protection early.`;
 			} else if (distinctTops.size > 1) {
 				layeringAdvice = `Conditions shift across the window (${rangeDesc}) — keep a packable outer layer ready.`;
 			} else {
@@ -555,17 +667,34 @@ export function getRecommendation(
 	}
 
 	const advisories: string[] = [];
-	if (effectivePrecip >= prefs.umbrellaProb) {
+	if (baseOutfit.isFreezingPrecip) {
+		advisories.push(
+			'Freezing rain or icy drizzle expected — wear high-traction waterproof boots and skip the umbrella.'
+		);
+	} else if (baseOutfit.isSnowing) {
+		advisories.push(
+			`Snowfall expected (${effectivePrecip}% chance) — waterproof traction boots and insulated shell advised over an umbrella.`
+		);
+	} else if (baseOutfit.isRaining && baseOutfit.isUmbrellaUnsafeWind) {
+		advisories.push(
+			`Strong gusts (${formatWindFromKmh(effectiveWind, prefs.unitSystem)}) with rain — skip the umbrella and wear a hooded waterproof shell.`
+		);
+	} else if (baseOutfit.isHeavyPrecip) {
+		advisories.push(
+			`Heavy rain expected (${effectivePrecipMm > 0 ? `${effectivePrecipMm} mm/h · ` : ''}${effectivePrecip}% chance) — full waterproof shell and boots advised.`
+		);
+	} else if (effectivePrecip >= prefs.umbrellaProb) {
 		advisories.push(
 			`Rain likely (${effectivePrecip}% chance) — bring waterproof outer layer or umbrella.`
 		);
 	}
-	if (effectiveWind >= 24) {
+
+	if (effectiveWind >= 24 && !(baseOutfit.isRaining && baseOutfit.isUmbrellaUnsafeWind)) {
 		advisories.push(
 			`Breezy conditions up to ${formatWindFromKmh(effectiveWind, prefs.unitSystem)} — a wind-resistant shell helps.`
 		);
 	}
-	if (effectiveUv >= 5 && effectivePrecip < prefs.umbrellaProb) {
+	if (effectiveUv >= 5 && !baseOutfit.isRaining && !baseOutfit.isSnowing && !baseOutfit.isFreezingPrecip) {
 		advisories.push(
 			`Elevated UV index (${Math.round(effectiveUv)}) — sunglasses and sunscreen advised.`
 		);
@@ -582,6 +711,7 @@ export function getRecommendation(
 		...baseOutfit,
 		representativeUtciC,
 		effectivePrecipProb: effectivePrecip,
+		effectivePrecipMm,
 		effectiveWindKmh: effectiveWind,
 		summary: summaryParts.join(' '),
 		layeringAdvice,

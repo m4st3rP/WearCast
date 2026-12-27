@@ -106,20 +106,33 @@ public class WearCastEngineTest {
             int precipProb = ((Number) v.get("precipProb")).intValue();
             double windKmh = ((Number) v.get("windKmh")).doubleValue();
             double uvIndex = ((Number) v.get("uvIndex")).doubleValue();
+            int weatherCode = v.get("weatherCode") != null ? ((Number) v.get("weatherCode")).intValue() : -1;
+            double precipMm = v.get("precipMm") != null ? ((Number) v.get("precipMm")).doubleValue() : 0.0;
             String activity = (String) v.get("activity");
             double sensitivity = ((Number) v.get("sensitivity")).doubleValue();
             String expectedTops = (String) v.get("expectedTops");
             String expectedBottoms = (String) v.get("expectedBottoms");
+            Boolean expectedHasUmbrella = (Boolean) v.get("expectedHasUmbrella");
 
             WearCastEngine.OutfitResult result = WearCastEngine.evaluateOutfit(
                 utciC,
                 precipProb,
                 windKmh,
                 uvIndex,
+                weatherCode,
+                precipMm,
+                null,
                 defaultConfig(activity, sensitivity)
             );
             assertEquals(name + " tops", expectedTops, result.tops);
             assertEquals(name + " bottoms", expectedBottoms, result.bottoms);
+            if (expectedHasUmbrella != null) {
+                assertEquals(
+                    name + " umbrella",
+                    expectedHasUmbrella.booleanValue(),
+                    result.accessories.contains("Compact Umbrella")
+                );
+            }
         }
 
         // Commute (+2°C shift): 13°C -> 15°C perceived => Sweater / Hoodie
@@ -143,6 +156,14 @@ public class WearCastEngineTest {
         assertTrue(freezingRain.accessories.contains("Warm Gloves"));
         assertTrue(freezingRain.accessories.contains("Scarf or Neck Gaiter"));
         assertTrue(freezingRain.accessories.contains("Compact Umbrella"));
+
+        // Freezing rain WMO code 67: high-traction boots and NO umbrella
+        WearCastEngine.OutfitResult icyRain = WearCastEngine.evaluateOutfit(
+            0.0, 85, 18, 0, 67, 2.0, null, defaultConfig("casual", 0)
+        );
+        assertTrue(icyRain.isFreezingPrecip);
+        assertEquals("High-Traction Waterproof Boots", icyRain.footwear);
+        assertFalse(icyRain.accessories.contains("Compact Umbrella"));
     }
 
     @Test
@@ -178,13 +199,32 @@ public class WearCastEngineTest {
     }
 
     @Test
-    public void computeNextUncoveredDelayMsTargetsDayAfterCoveredUntil() {
+    public void scheduleWindowsNotificationIdsAndDailyDelayMatchWeb() {
+        assertEquals(20261228, WearCastEngine.notificationIdForDate("2026-12-28"));
+        assertEquals(7001, WearCastEngine.notificationIdForDate("invalid"));
+
+        int[] workday = WearCastEngine.resolveScheduleWindowHours("workday", 8, 18, 7);
+        assertEquals(8, workday[0]);
+        assertEquals(18, workday[1]);
+
+        int[] custom = WearCastEngine.resolveScheduleWindowHours("custom", 10, 20, 7);
+        assertEquals(10, custom[0]);
+        assertEquals(20, custom[1]);
+
         TimeZone utc = TimeZone.getTimeZone("UTC");
         Calendar now = Calendar.getInstance(utc);
         now.set(2026, Calendar.MAY, 1, 8, 0, 0);
         now.set(Calendar.MILLISECOND, 0);
 
-        // Covered until May 15 -> next run is May 16 at 07:00 UTC (14 days + 23 hours later)
+        // Daily delay when 07:00 already passed at 08:00 -> tomorrow 07:00 (23h)
+        long dailyDelay = WearCastEngine.computeNextDailyDelayMs(
+            "07:00",
+            now.getTimeInMillis(),
+            utc
+        );
+        assertEquals(23L * 3600_000L, dailyDelay);
+
+        // Covered until May 15 -> next uncovered run is May 16 at 07:00 UTC (14 days + 23 hours later)
         long delayMs = WearCastEngine.computeNextUncoveredDelayMs(
             "07:00",
             "2026-05-15",
@@ -193,15 +233,6 @@ public class WearCastEngineTest {
         );
         long expectedMs = ((14L * 24L) + 23L) * 3600_000L;
         assertEquals(expectedMs, delayMs);
-
-        // When no coveredUntilDate is set and 07:00 already passed at 08:00 -> tomorrow 07:00 (23h)
-        long nextDayDelay = WearCastEngine.computeNextUncoveredDelayMs(
-            "07:00",
-            "",
-            now.getTimeInMillis(),
-            utc
-        );
-        assertEquals(23L * 3600_000L, nextDayDelay);
     }
 
     /** Minimal zero-dependency JSON parser for reading golden-vectors.json in pure JVM tests. */

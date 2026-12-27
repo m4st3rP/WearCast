@@ -44,10 +44,13 @@
 			"precipProb": 10,
 			"windKmh": 15,
 			"uvIndex": 1,
+			"weatherCode": 2,
+			"precipMm": 0,
 			"activity": "casual",
 			"sensitivity": 0,
 			"expectedTops": "Sweater & Heavy Winter Coat",
-			"expectedBottoms": "Insulated / Lined Pants"
+			"expectedBottoms": "Insulated / Lined Pants",
+			"expectedHasUmbrella": false
 		},
 		{
 			"name": "cool_windy_casual",
@@ -55,10 +58,13 @@
 			"precipProb": 10,
 			"windKmh": 30,
 			"uvIndex": 2,
+			"weatherCode": 3,
+			"precipMm": 0,
 			"activity": "casual",
 			"sensitivity": 0,
 			"expectedTops": "Sweater & Windbreaker",
-			"expectedBottoms": "Long Pants"
+			"expectedBottoms": "Long Pants",
+			"expectedHasUmbrella": false
 		},
 		{
 			"name": "cool_rainy_active",
@@ -66,10 +72,13 @@
 			"precipProb": 75,
 			"windKmh": 14,
 			"uvIndex": 1,
+			"weatherCode": 61,
+			"precipMm": 1.2,
 			"activity": "active",
 			"sensitivity": 0,
 			"expectedTops": "Long Sleeve & Rain Shell",
-			"expectedBottoms": "Long Pants"
+			"expectedBottoms": "Long Pants",
+			"expectedHasUmbrella": true
 		},
 		{
 			"name": "warm_dry_sunny",
@@ -77,10 +86,41 @@
 			"precipProb": 5,
 			"windKmh": 6,
 			"uvIndex": 7,
+			"weatherCode": 0,
+			"precipMm": 0,
 			"activity": "casual",
 			"sensitivity": 0,
 			"expectedTops": "T-Shirt",
-			"expectedBottoms": "Shorts"
+			"expectedBottoms": "Shorts",
+			"expectedHasUmbrella": false
+		},
+		{
+			"name": "snowfall_casual",
+			"utciC": -1,
+			"precipProb": 80,
+			"windKmh": 18,
+			"uvIndex": 1,
+			"weatherCode": 73,
+			"precipMm": 1.8,
+			"activity": "casual",
+			"sensitivity": 0,
+			"expectedTops": "Sweater & Insulated Waterproof Coat",
+			"expectedBottoms": "Insulated / Lined Pants",
+			"expectedHasUmbrella": false
+		},
+		{
+			"name": "high_wind_rain_casual",
+			"utciC": 11,
+			"precipProb": 85,
+			"windKmh": 42,
+			"uvIndex": 1,
+			"weatherCode": 63,
+			"precipMm": 2.5,
+			"activity": "casual",
+			"sensitivity": 0,
+			"expectedTops": "Sweater & Hooded Waterproof Shell",
+			"expectedBottoms": "Long Pants",
+			"expectedHasUmbrella": false
 		}
 	]
 }

@@ -8,15 +8,35 @@ import { isWeatherFresh, weather } from '../stores/weather';
 import { fetchWeather } from './weather';
 import {
 	buildDailyNotificationSchedule,
+	buildDayWeatherSlice,
 	buildScheduleSignature,
 	getCoveredUntilDate,
 	isSchedulableForecastForLocation,
+	parseNotificationTime,
 	type ScheduledOutfitNotification
 } from './schedule';
+import { getRecommendation } from './recommendation';
+import { resolveScheduleWindow } from './preferences-model';
+import {
+	displayTempFromCelsius,
+	formatTempFromCelsius,
+	getWeatherCodeInfo
+} from './utci';
 
 export { buildScheduleSignature, isSchedulableForecastForLocation };
 
 const CHANNEL_ID = 'wearcast-daily';
+
+export interface WidgetSnapshotPayload {
+	cityName: string;
+	conditionLabel: string;
+	tops: string;
+	bottoms: string;
+	feltTempText: string;
+	tempRangeText: string;
+	alertText: string;
+	updatedAt: string;
+}
 
 interface WearCastNativePlugin {
 	syncBackgroundWorker(options: {
@@ -28,6 +48,9 @@ interface WearCastNativePlugin {
 		unitSystem: 'metric' | 'imperial';
 		sensitivity: number;
 		activityProfile: string;
+		schedulePreset?: string;
+		customWindowStart?: number;
+		customWindowEnd?: number;
 		shortsTemp: number; // Canonical °C
 		sweaterTemp: number; // Canonical °C
 		jacketTemp: number; // Canonical °C
@@ -36,6 +59,7 @@ interface WearCastNativePlugin {
 		umbrellaProb: number;
 		coveredUntilDate?: string;
 	}): Promise<{ scheduled: boolean; nextRunHours?: number }>;
+	syncWidgetData(options: WidgetSnapshotPayload): Promise<{ updated: boolean }>;
 	openBatteryOptimizationSettings(): Promise<{ opened: boolean }>;
 	openExactAlarmSettings(): Promise<{ opened: boolean }>;
 	getReliabilityStatus(): Promise<{
@@ -265,6 +289,9 @@ async function runScheduleDailyNotification(options: { force?: boolean } = {}) {
 						unitSystem: prefs.unitSystem,
 						sensitivity: prefs.sensitivity,
 						activityProfile: prefs.activityProfile,
+						schedulePreset: prefs.schedulePreset,
+						customWindowStart: prefs.customWindowStart,
+						customWindowEnd: prefs.customWindowEnd,
 						shortsTemp: prefs.shortsTemp,
 						sweaterTemp: prefs.sweaterTemp,
 						jacketTemp: prefs.jacketTemp,
@@ -372,7 +399,7 @@ async function runScheduleDailyNotification(options: { force?: boolean } = {}) {
 				}
 			}
 
-			// Sync Android background worker starting cleanly after the covered reminder date (Day 16+)
+			// Sync Android daily morning background worker (deduplicates with Capacitor's offline 14-day fallback)
 			if (Capacitor.getPlatform() === 'android') {
 				try {
 					const coveredUntilDate = getCoveredUntilDate(scheduleItems);
@@ -385,6 +412,9 @@ async function runScheduleDailyNotification(options: { force?: boolean } = {}) {
 						unitSystem: prefs.unitSystem,
 						sensitivity: prefs.sensitivity,
 						activityProfile: prefs.activityProfile,
+						schedulePreset: prefs.schedulePreset,
+						customWindowStart: prefs.customWindowStart,
+						customWindowEnd: prefs.customWindowEnd,
 						shortsTemp: prefs.shortsTemp,
 						sweaterTemp: prefs.sweaterTemp,
 						jacketTemp: prefs.jacketTemp,
@@ -520,11 +550,74 @@ export async function sendTestNotification(): Promise<{ sent: boolean; message: 
 	};
 }
 
+/**
+ * Pushes today's computed outfit snapshot to the Android Home Screen Widget.
+ * Safe no-op on web or non-Android runtimes.
+ */
+export async function syncAndroidWidgetSnapshot(): Promise<void> {
+	if (!browser || !Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
+
+	const currentWeather = get(weather).data;
+	const loc = get(location);
+	const prefs = get(preferences);
+	if (!currentWeather || !loc.name) return;
+
+	try {
+		const { hours } = parseNotificationTime(prefs.notificationTime);
+		const customWin =
+			prefs.schedulePreset !== 'now' ? resolveScheduleWindow(prefs) : null;
+		const slice = customWin
+			? buildDayWeatherSlice(currentWeather, currentWeather.currentDate, hours, customWin)
+			: null;
+		const rec = slice
+			? getRecommendation(slice, prefs, undefined, 'day')
+			: getRecommendation(currentWeather, prefs, undefined, 'current');
+
+		const unitSym = prefs.unitSystem === 'metric' ? '°C' : '°F';
+		const minDisp = displayTempFromCelsius(currentWeather.daily.tempMin, prefs.unitSystem);
+		const maxDisp = displayTempFromCelsius(currentWeather.daily.tempMax, prefs.unitSystem);
+		const tempRangeText = `${minDisp}–${maxDisp}${unitSym}`;
+		const feltTempText = `Feels ${formatTempFromCelsius(rec.perceivedUtciC, prefs.unitSystem)}`;
+		const conditionLabel = getWeatherCodeInfo(
+			currentWeather.current.weatherCode,
+			currentWeather.current.isDay
+		).label;
+
+		const alertText = rec.isFreezingPrecip
+			? 'Freezing rain — traction boots advised'
+			: rec.isSnowing
+				? `Snow ${rec.effectivePrecipProb}% · ${rec.footwear}`
+				: rec.isRaining && rec.isUmbrellaUnsafeWind
+					? 'Windy rain — hooded shell, skip umbrella'
+					: rec.isRaining
+						? `Rain ${rec.effectivePrecipProb}% · ${rec.footwear}`
+						: rec.accessories.length > 0
+							? `Bring: ${rec.accessories.join(', ')}`
+							: rec.footwear;
+
+		const now = new Date();
+		const updatedAt = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+
+		await WearCastNative.syncWidgetData({
+			cityName: loc.name,
+			conditionLabel,
+			tops: rec.tops,
+			bottoms: rec.bottoms,
+			feltTempText,
+			tempRangeText,
+			alertText,
+			updatedAt
+		});
+	} catch {
+		// Widget bridge is only active inside the compiled Android APK
+	}
+}
+
 let lifecycleBound = false;
 
 /**
- * Keeps the 14-day notification queue synced cleanly when fresh weather arrives,
- * location changes, or notification/threshold preferences settle.
+ * Keeps the 14-day notification queue and Android Home Screen Widget synced cleanly
+ * when fresh weather arrives, location changes, or notification/threshold preferences settle.
  * Never prompts for permission on cold launch.
  */
 export function initNotificationLifecycle() {
@@ -536,6 +629,7 @@ export function initNotificationLifecycle() {
 		if (rescheduleTimer) clearTimeout(rescheduleTimer);
 		rescheduleTimer = setTimeout(() => {
 			scheduleDailyNotification();
+			syncAndroidWidgetSnapshot();
 		}, delayMs);
 	};
 

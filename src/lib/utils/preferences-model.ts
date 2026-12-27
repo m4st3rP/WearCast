@@ -1,6 +1,16 @@
 import type { ActivityProfile } from './recommendation';
 import { fahrenheitToCelsius, round1, type UnitSystem } from './utci';
 
+export type SchedulePreset = 'now' | 'commute' | 'workday' | 'evening' | 'custom';
+
+export interface ScheduleWindow {
+	preset: SchedulePreset;
+	startHour: number; // 0..23
+	endHour: number; // 1..23
+	label: string;
+	shortRange: string;
+}
+
 /**
  * All temperature thresholds and sensitivity are canonically stored in °C.
  * `unitSystem` is strictly a display/input formatting preference.
@@ -18,6 +28,9 @@ export interface Preferences {
 	unitSystem: UnitSystem;
 	sensitivity: number; // °C (-5..+5; positive = feels colder)
 	activityProfile: ActivityProfile;
+	schedulePreset: SchedulePreset;
+	customWindowStart: number; // 0..22
+	customWindowEnd: number; // 1..23
 }
 
 export type ThresholdKey =
@@ -35,6 +48,15 @@ export const THRESHOLD_BOUNDS_C: Record<ThresholdKey, { min: number; max: number
 	accessoriesTemp: { min: -20, max: 10 }
 };
 
+export const SCHEDULE_PRESETS: Record<
+	Exclude<SchedulePreset, 'now' | 'custom'>,
+	{ startHour: number; endHour: number; label: string }
+> = {
+	commute: { startHour: 7, endHour: 19, label: 'Commute' },
+	workday: { startHour: 8, endHour: 18, label: 'Workday' },
+	evening: { startHour: 17, endHour: 23, label: 'Evening' }
+};
+
 export const defaultPreferences: Preferences = {
 	schemaVersion: 2,
 	shortsTemp: 22,
@@ -47,7 +69,10 @@ export const defaultPreferences: Preferences = {
 	notificationTime: '07:00',
 	unitSystem: 'metric',
 	sensitivity: 0,
-	activityProfile: 'casual'
+	activityProfile: 'casual',
+	schedulePreset: 'now',
+	customWindowStart: 8,
+	customWindowEnd: 18
 };
 
 function clamp(val: number, min: number, max: number): number {
@@ -66,6 +91,50 @@ export function clampSensitivity(value: number): number {
 export function clampUmbrellaProb(value: number): number {
 	if (!Number.isFinite(value)) return defaultPreferences.umbrellaProb;
 	return Math.round(clamp(value, 10, 100) / 5) * 5;
+}
+
+export function clampScheduleHours(
+	startRaw: number,
+	endRaw: number
+): { startHour: number; endHour: number } {
+	const start = Number.isFinite(startRaw) ? Math.floor(clamp(startRaw, 0, 22)) : 8;
+	const end = Number.isFinite(endRaw) ? Math.floor(clamp(endRaw, start + 1, 23)) : Math.max(start + 1, 18);
+	return { startHour: start, endHour: end };
+}
+
+function padHour(h: number): string {
+	return `${String(h).padStart(2, '0')}:00`;
+}
+
+/**
+ * Resolves the active out-of-house schedule window for display and weather slicing.
+ * For 'now', returns null (meaning live Now + 8h lookahead).
+ */
+export function resolveScheduleWindow(
+	prefs: Pick<Preferences, 'schedulePreset' | 'customWindowStart' | 'customWindowEnd'>
+): ScheduleWindow | null {
+	if (prefs.schedulePreset === 'now') return null;
+	if (prefs.schedulePreset === 'custom') {
+		const { startHour, endHour } = clampScheduleHours(
+			prefs.customWindowStart,
+			prefs.customWindowEnd
+		);
+		return {
+			preset: 'custom',
+			startHour,
+			endHour,
+			label: 'Custom Window',
+			shortRange: `${padHour(startHour)}–${padHour(endHour)}`
+		};
+	}
+	const presetCfg = SCHEDULE_PRESETS[prefs.schedulePreset];
+	return {
+		preset: prefs.schedulePreset,
+		startHour: presetCfg.startHour,
+		endHour: presetCfg.endHour,
+		label: presetCfg.label,
+		shortRange: `${padHour(presetCfg.startHour)}–${padHour(presetCfg.endHour)}`
+	};
 }
 
 /**
@@ -199,6 +268,23 @@ export function sanitizePreferences(
 			? clampUmbrellaProb(parsed.umbrellaProb)
 			: defaultPreferences.umbrellaProb;
 
+	const validPreset: SchedulePreset =
+		parsed.schedulePreset === 'commute' ||
+		parsed.schedulePreset === 'workday' ||
+		parsed.schedulePreset === 'evening' ||
+		parsed.schedulePreset === 'custom'
+			? parsed.schedulePreset
+			: 'now';
+
+	const customBounds = clampScheduleHours(
+		typeof parsed.customWindowStart === 'number'
+			? parsed.customWindowStart
+			: defaultPreferences.customWindowStart,
+		typeof parsed.customWindowEnd === 'number'
+			? parsed.customWindowEnd
+			: defaultPreferences.customWindowEnd
+	);
+
 	let sanitized: Preferences = {
 		schemaVersion: 2,
 		shortsTemp: readTempC('shortsTemp'),
@@ -219,7 +305,10 @@ export function sanitizePreferences(
 		activityProfile:
 			parsed.activityProfile === 'commute' || parsed.activityProfile === 'active'
 				? parsed.activityProfile
-				: 'casual'
+				: 'casual',
+		schedulePreset: validPreset,
+		customWindowStart: customBounds.startHour,
+		customWindowEnd: customBounds.endHour
 	};
 
 	sanitized = applyThresholdUpdate(sanitized, 'heavyJacketTemp', sanitized.heavyJacketTemp);
@@ -235,6 +324,9 @@ export function resetThresholdsPreservingDelivery(prefs: Preferences): Preferenc
 		...defaultPreferences,
 		unitSystem: prefs.unitSystem,
 		notificationsEnabled: prefs.notificationsEnabled,
-		notificationTime: prefs.notificationTime
+		notificationTime: prefs.notificationTime,
+		schedulePreset: prefs.schedulePreset,
+		customWindowStart: prefs.customWindowStart,
+		customWindowEnd: prefs.customWindowEnd
 	};
 }

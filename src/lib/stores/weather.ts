@@ -2,13 +2,14 @@ import { writable, get } from 'svelte/store';
 import { browser } from '$app/environment';
 import { location } from './location';
 import { isSameCity, makeCityKey } from '../utils/city-match';
-import { buildFallbackWeather, fetchWeather, type WeatherData } from '../utils/weather';
+import { buildFallbackWeather, fetchWeather, resolveLiveHourIndex, type WeatherData } from '../utils/weather';
 import {
 	findCachedCityWeather,
 	upsertCachedCityEntry,
 	WEATHER_MAX_OFFLINE_AGE_MS,
 	type CachedCityEntry
 } from '../utils/weather-cache';
+import { getWeatherCodeInfo, type WeatherIconKind } from '../utils/utci';
 
 export {
 	findCachedCityWeather,
@@ -22,6 +23,13 @@ export interface WeatherState {
 	loading: boolean;
 	error: string | null;
 	lastUpdated: string | null;
+}
+
+export interface CachedCityPreview {
+	tempC: number;
+	utciC: number;
+	icon: WeatherIconKind;
+	label: string;
 }
 
 const CACHE_KEY = 'wearcast-weather-cache-v4';
@@ -52,6 +60,8 @@ function readCacheMap(): CachedCityEntry[] {
 	}
 }
 
+export const cachedCityEntries = writable<CachedCityEntry[]>(readCacheMap());
+
 function readCachedWeather(
 	lat: number,
 	lon: number,
@@ -65,9 +75,39 @@ function writeCachedWeather(lat: number, lon: number, data: WeatherData) {
 	try {
 		const updated = upsertCachedCityEntry(readCacheMap(), lat, lon, data);
 		window.localStorage.setItem(CACHE_KEY, JSON.stringify(updated));
+		cachedCityEntries.set(updated);
 	} catch {
 		// Ignore quota errors
 	}
+}
+
+/**
+ * Extracts a compact current temperature and icon preview for a saved city from local cache.
+ */
+export function getCachedCityPreview(
+	entries: CachedCityEntry[],
+	lat: number,
+	lon: number,
+	now: Date = new Date()
+): CachedCityPreview | null {
+	const data = findCachedCityWeather(entries, lat, lon, now.getTime());
+	if (!data) return null;
+	const liveIdx = resolveLiveHourIndex(data, now);
+	const fetchedMs = Date.parse(data.fetchedAt);
+	const useHourly = !Number.isNaN(fetchedMs) && now.getTime() - fetchedMs >= 45 * 60 * 1000;
+	const tempC = useHourly ? (data.hourly.temp[liveIdx] ?? data.current.temp) : data.current.temp;
+	const utciC = useHourly ? (data.hourly.utci[liveIdx] ?? data.current.utci) : data.current.utci;
+	const code = useHourly
+		? (data.hourly.weatherCode[liveIdx] ?? data.current.weatherCode)
+		: data.current.weatherCode;
+	const isDay = useHourly ? (data.hourly.isDay[liveIdx] ?? data.current.isDay) : data.current.isDay;
+	const info = getWeatherCodeInfo(code, isDay);
+	return {
+		tempC,
+		utciC,
+		icon: info.icon,
+		label: info.label
+	};
 }
 
 export function isWeatherFresh(data: WeatherData | null, maxAgeMs = WEATHER_STALE_MS): boolean {
@@ -95,7 +135,6 @@ export async function updateWeather(options: { force?: boolean } = {}) {
 	const currentData = get(weather).data;
 	const currentMatchesCity = currentData !== null && isSameCity(currentData, loc);
 
-	// Skip redundant network calls when fresh data for this exact city is already loaded
 	if (
 		!options.force &&
 		cached &&
@@ -113,7 +152,6 @@ export async function updateWeather(options: { force?: boolean } = {}) {
 	const controller = new AbortController();
 	activeController = controller;
 
-	// Never show another city's weather under the newly selected city's header while loading
 	const loadingData = cached ?? (currentMatchesCity ? currentData : null);
 	weather.set({
 		data: loadingData,
@@ -143,8 +181,6 @@ export async function updateWeather(options: { force?: boolean } = {}) {
 				lastUpdated: cached.fetchedAt
 			});
 		} else {
-			// Do not silently fabricate fake weather when offline with no cache;
-			// expose the error state so the user can retry or opt into a seasonal estimate.
 			weather.set({
 				data: null,
 				loading: false,

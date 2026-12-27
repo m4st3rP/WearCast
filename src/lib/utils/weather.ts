@@ -15,6 +15,8 @@ export interface DailyForecastDay {
 	precipSum: number; // mm
 	windMax: number; // km/h
 	uvMax: number;
+	sunrise?: string; // YYYY-MM-DDTHH:mm in location timezone
+	sunset?: string; // YYYY-MM-DDTHH:mm in location timezone
 }
 
 export interface WeatherData {
@@ -37,12 +39,15 @@ export interface WeatherData {
 		uvIndex: number;
 		isDay: boolean;
 		precipitation: number; // mm
+		shortwaveRadiation?: number; // W/m²
 	};
 	daily: {
 		precipProbMax: number;
 		tempMax: number; // °C
 		tempMin: number; // °C
 		uvMax: number;
+		sunrise?: string;
+		sunset?: string;
 	};
 	dailyDays: DailyForecastDay[];
 	hourly: {
@@ -52,6 +57,8 @@ export interface WeatherData {
 		humidity: number[]; // %
 		windSpeed: number[]; // km/h
 		precipProb: number[]; // %
+		precipitation?: number[]; // mm/h
+		shortwaveRadiation?: number[]; // W/m²
 		uvIndex: number[];
 		weatherCode: number[];
 		isDay: boolean[];
@@ -100,7 +107,6 @@ export function findCurrentHourIndex(hourlyTimes: string[], currentLocalTime?: s
 		const exactIdx = hourlyTimes.indexOf(targetHour);
 		if (exactIdx !== -1) return exactIdx;
 
-		// If targetHour is not an exact match (e.g., past or before range), pick closest lexically/chronologically
 		let closestTargetIdx = 0;
 		for (let i = 0; i < hourlyTimes.length; i++) {
 			if (hourlyTimes[i] <= targetHour) {
@@ -170,7 +176,7 @@ export async function fetchWeather(
 		hourly:
 			'temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,shortwave_radiation,uv_index,is_day',
 		daily:
-			'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max,uv_index_max',
+			'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max,uv_index_max,sunrise,sunset',
 		forecast_days: '14',
 		timezone: 'auto'
 	});
@@ -217,6 +223,7 @@ export async function fetchWeather(
 	const hourlyWindKmh: Array<number | null> = data.hourly?.wind_speed_10m ?? [];
 	const hourlySolar: Array<number | null> = data.hourly?.shortwave_radiation ?? [];
 	const hourlyPrecipProb: Array<number | null> = data.hourly?.precipitation_probability ?? [];
+	const hourlyPrecipMm: Array<number | null> = data.hourly?.precipitation ?? [];
 	const hourlyUv: Array<number | null> = data.hourly?.uv_index ?? [];
 	const hourlyCode: Array<number | null> = data.hourly?.weather_code ?? [];
 	const hourlyIsDayNum: Array<number | null> = data.hourly?.is_day ?? [];
@@ -251,6 +258,9 @@ export async function fetchWeather(
 	const currentDate = currentTimeStr.slice(0, 10);
 
 	const dailyDates: string[] = data.daily?.time ?? [];
+	const dailySunrise: Array<string | null> = data.daily?.sunrise ?? [];
+	const dailySunset: Array<string | null> = data.daily?.sunset ?? [];
+
 	const dailyDays: DailyForecastDay[] = dailyDates.map((dateStr, idx) => {
 		const dayUtcIs: number[] = [];
 		for (let h = 0; h < hourlyTime.length; h++) {
@@ -273,7 +283,9 @@ export async function fetchWeather(
 			precipProbMax: Math.round(data.daily.precipitation_probability_max?.[idx] ?? 0),
 			precipSum: round1(data.daily.precipitation_sum?.[idx] ?? 0),
 			windMax: round1(data.daily.wind_speed_10m_max?.[idx] ?? 10),
-			uvMax: round1(data.daily.uv_index_max?.[idx] ?? 2)
+			uvMax: round1(data.daily.uv_index_max?.[idx] ?? 2),
+			sunrise: dailySunrise[idx] ?? undefined,
+			sunset: dailySunset[idx] ?? undefined
 		};
 	});
 
@@ -283,7 +295,9 @@ export async function fetchWeather(
 			precipProbMax: 0,
 			tempMax: round1(currentTempC + 3),
 			tempMin: round1(currentTempC - 3),
-			uvMax: round1(hourlyUv[currentIdx] ?? 1)
+			uvMax: round1(hourlyUv[currentIdx] ?? 1),
+			sunrise: undefined,
+			sunset: undefined
 		};
 
 	return {
@@ -305,13 +319,16 @@ export async function fetchWeather(
 			windSpeed: round1(currentWindKmh),
 			uvIndex: round1(hourlyUv[currentIdx] ?? 1),
 			isDay: (data.current?.is_day ?? hourlyIsDayNum[currentIdx] ?? 1) === 1,
-			precipitation: round1(data.current?.precipitation ?? 0)
+			precipitation: round1(data.current?.precipitation ?? hourlyPrecipMm[currentIdx] ?? 0),
+			shortwaveRadiation: Math.round(currentSolar)
 		},
 		daily: {
 			precipProbMax: todayDaily.precipProbMax,
 			tempMax: todayDaily.tempMax,
 			tempMin: todayDaily.tempMin,
-			uvMax: todayDaily.uvMax
+			uvMax: todayDaily.uvMax,
+			sunrise: todayDaily.sunrise,
+			sunset: todayDaily.sunset
 		},
 		dailyDays,
 		hourly: {
@@ -321,6 +338,8 @@ export async function fetchWeather(
 			humidity: hourlyHumidity.map((h) => Math.round(h ?? 55)),
 			windSpeed: hourlyWindKmh.map((w) => round1(w ?? 8)),
 			precipProb: hourlyPrecipProb.map((p) => Math.round(p ?? 0)),
+			precipitation: hourlyTime.map((_, i) => round1(hourlyPrecipMm[i] ?? 0)),
+			shortwaveRadiation: hourlyTime.map((_, i) => Math.round(hourlySolar[i] ?? 0)),
 			uvIndex: hourlyUv.map((u) => round1(u ?? 0)),
 			weatherCode: hourlyCode.map((c) => c ?? 2),
 			isDay: hourlyIsDayNum.map((v) => v === 1)
@@ -339,7 +358,6 @@ export function buildFallbackWeather(
 ): WeatherData {
 	const absLat = Math.abs(lat);
 	const month = now.getMonth(); // 0..11
-	// Peak summer around July (month 6) in northern hemisphere, January (month 0) in southern
 	const seasonalPhase = ((month - (lat >= 0 ? 6 : 0)) / 12) * Math.PI * 2;
 	const seasonalAmplitude = absLat < 15 ? 2 : absLat < 35 ? 7 : 11;
 	const annualMeanC = absLat > 55 ? 7 : absLat > 40 ? 12 : absLat > 25 ? 19 : 26;
@@ -351,6 +369,8 @@ export function buildFallbackWeather(
 	const hourlyHumidity: number[] = [];
 	const hourlyWind: number[] = [];
 	const hourlyPrecipProb: number[] = [];
+	const hourlyPrecipMm: number[] = [];
+	const hourlySolar: number[] = [];
 	const hourlyUv: number[] = [];
 	const hourlyCode: number[] = [];
 	const hourlyIsDay: boolean[] = [];
@@ -376,19 +396,28 @@ export function buildFallbackWeather(
 			const hh = String(h).padStart(2, '0');
 			hourlyTime.push(`${dateStr}T${hh}:00`);
 
-			// Diurnal curve: coolest at 05:00, warmest at 15:00
 			const diurnal = -Math.cos(((h - 5) / 24) * Math.PI * 2) * 4.5;
 			const tempC = round1(baseMeanC + dayOffset + diurnal);
 			const humidity = rainDay ? 78 : h >= 12 && h <= 17 ? 52 : 66;
 			const windKmh = rainDay ? 21 : 12 + (h % 5);
 			const isDay = h >= 7 && h <= 18;
 			const solar = isDay
-				? Math.max(0, Math.sin(((h - 7) / 11) * Math.PI) * (rainDay ? 140 : 540))
+				? Math.round(Math.max(0, Math.sin(((h - 7) / 11) * Math.PI) * (rainDay ? 140 : 540)))
 				: 0;
 			const utciC = calculateUtciCelsius(tempC, humidity, windKmh, solar);
 			const precipProb = rainDay ? (h >= 11 && h <= 18 ? 65 : 35) : 10;
+			const precipMm = rainDay && h >= 11 && h <= 18 ? 1.2 : 0;
 			const uv = isDay ? round1((solar / 600) * 6) : 0;
-			const code = rainDay ? (h >= 11 && h <= 18 ? 61 : 3) : h >= 10 && h <= 16 ? 1 : 2;
+			const isColdPrecip = tempC <= 0.5;
+			const code = rainDay
+				? h >= 11 && h <= 18
+					? isColdPrecip
+						? 73
+						: 61
+					: 3
+				: h >= 10 && h <= 16
+					? 1
+					: 2;
 
 			dayTempsC.push(tempC);
 			dayUtcIsC.push(utciC);
@@ -398,14 +427,18 @@ export function buildFallbackWeather(
 			hourlyHumidity.push(humidity);
 			hourlyWind.push(windKmh);
 			hourlyPrecipProb.push(precipProb);
+			hourlyPrecipMm.push(precipMm);
+			hourlySolar.push(solar);
 			hourlyUv.push(uv);
 			hourlyCode.push(code);
 			hourlyIsDay.push(isDay);
 		}
 
+		const meanTemp = dayTempsC.reduce((a, b) => a + b, 0) / dayTempsC.length;
+
 		dailyDays.push({
 			date: dateStr,
-			weatherCode: rainDay ? 61 : 2,
+			weatherCode: rainDay ? (meanTemp <= 0.5 ? 73 : 61) : 2,
 			tempMax: round1(Math.max(...dayTempsC)),
 			tempMin: round1(Math.min(...dayTempsC)),
 			utciMax: round1(Math.max(...dayUtcIsC)),
@@ -413,7 +446,9 @@ export function buildFallbackWeather(
 			precipProbMax: rainDay ? 65 : 15,
 			precipSum: rainDay ? 4.2 : 0,
 			windMax: rainDay ? 22 : 16,
-			uvMax: rainDay ? 2.1 : 5.2
+			uvMax: rainDay ? 2.1 : 5.2,
+			sunrise: `${dateStr}T07:05`,
+			sunset: `${dateStr}T18:40`
 		});
 	}
 
@@ -440,13 +475,16 @@ export function buildFallbackWeather(
 			windSpeed: hourlyWind[curHour],
 			uvIndex: hourlyUv[curHour],
 			isDay: hourlyIsDay[curHour],
-			precipitation: 0
+			precipitation: hourlyPrecipMm[curHour],
+			shortwaveRadiation: hourlySolar[curHour]
 		},
 		daily: {
 			precipProbMax: today.precipProbMax,
 			tempMax: today.tempMax,
 			tempMin: today.tempMin,
-			uvMax: today.uvMax
+			uvMax: today.uvMax,
+			sunrise: today.sunrise,
+			sunset: today.sunset
 		},
 		dailyDays,
 		hourly: {
@@ -456,6 +494,8 @@ export function buildFallbackWeather(
 			humidity: hourlyHumidity,
 			windSpeed: hourlyWind,
 			precipProb: hourlyPrecipProb,
+			precipitation: hourlyPrecipMm,
+			shortwaveRadiation: hourlySolar,
 			uvIndex: hourlyUv,
 			weatherCode: hourlyCode,
 			isDay: hourlyIsDay

@@ -101,7 +101,7 @@
 						? 'border-b-2 border-[#0F62FE] text-slate-950 dark:border-[#60A5FA] dark:text-white'
 						: 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'}"
 				>
-					7-Day Outlook
+					Outlook
 				</a>
 				<a
 					href="{base}/settings"

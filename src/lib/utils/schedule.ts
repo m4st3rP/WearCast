@@ -2,7 +2,7 @@ import { getDateKeyForUtcOffset, type WeatherData } from './weather';
 import { getRecommendation, type RecommendationPreferences } from './recommendation';
 import { displayTempFromCelsius } from './utci';
 import { isSameCity } from './city-match';
-import type { Preferences } from './preferences-model';
+import { resolveScheduleWindow, type Preferences } from './preferences-model';
 
 export interface ScheduledOutfitNotification {
 	id: number;
@@ -62,12 +62,14 @@ export function diffCalendarDays(dateStrA: string, dateStrB: string): number {
 
 /**
  * Slices a specific YYYY-MM-DD calendar day out of a multi-day WeatherData payload
- * so each day's recommendation reflects that calendar date's waking-hour forecast.
+ * so each day's recommendation reflects either the user's custom out-of-house window
+ * (e.g. 08:00–18:00) or default waking hours (targetHour..22:00).
  */
 export function buildDayWeatherSlice(
 	weather: WeatherData,
 	dateStr: string,
-	targetHour: number
+	targetHour: number,
+	windowRange?: { startHour: number; endHour: number } | null
 ): WeatherData | null {
 	const indices: number[] = [];
 	for (let i = 0; i < weather.hourly.time.length; i++) {
@@ -78,15 +80,18 @@ export function buildDayWeatherSlice(
 
 	if (indices.length === 0) return null;
 
-	// Focus the outfit recommendation on waking hours (targetHour..22:00) for that day
-	const startHour = Math.min(20, Math.max(6, targetHour));
+	const startHour = windowRange
+		? Math.max(0, Math.min(22, windowRange.startHour))
+		: Math.min(20, Math.max(6, targetHour));
+	const endHour = windowRange ? Math.max(startHour + 1, Math.min(23, windowRange.endHour)) : 22;
+
 	const wakeIndices = indices.filter((idx) => {
 		const m = weather.hourly.time[idx].match(/T(\d{2})/);
 		const hour = m ? Number(m[1]) : 12;
-		return hour >= startHour && hour <= 22;
+		return hour >= startHour && hour <= endHour;
 	});
 	const activeIndices = wakeIndices.length > 0 ? wakeIndices : indices;
-	const morningIdx = activeIndices[0];
+	const firstIdx = activeIndices[0];
 
 	const matchingDaily = weather.dailyDays.find((d) => d.date === dateStr);
 	const precipMax =
@@ -98,21 +103,25 @@ export function buildDayWeatherSlice(
 		currentDate: dateStr,
 		current: {
 			...weather.current,
-			time: weather.hourly.time[morningIdx],
-			temp: weather.hourly.temp[morningIdx],
-			utci: weather.hourly.utci[morningIdx],
-			humidity: weather.hourly.humidity[morningIdx] ?? weather.current.humidity,
-			windSpeed: weather.hourly.windSpeed[morningIdx] ?? weather.current.windSpeed,
-			uvIndex: weather.hourly.uvIndex[morningIdx] ?? weather.current.uvIndex,
-			weatherCode: weather.hourly.weatherCode[morningIdx] ?? weather.current.weatherCode,
-			isDay: weather.hourly.isDay[morningIdx] ?? true
+			time: weather.hourly.time[firstIdx],
+			temp: weather.hourly.temp[firstIdx],
+			utci: weather.hourly.utci[firstIdx],
+			humidity: weather.hourly.humidity[firstIdx] ?? weather.current.humidity,
+			windSpeed: weather.hourly.windSpeed[firstIdx] ?? weather.current.windSpeed,
+			uvIndex: weather.hourly.uvIndex[firstIdx] ?? weather.current.uvIndex,
+			weatherCode: weather.hourly.weatherCode[firstIdx] ?? weather.current.weatherCode,
+			isDay: weather.hourly.isDay[firstIdx] ?? true,
+			precipitation: weather.hourly.precipitation?.[firstIdx] ?? 0,
+			shortwaveRadiation: weather.hourly.shortwaveRadiation?.[firstIdx] ?? 0
 		},
 		daily: matchingDaily
 			? {
 					precipProbMax: matchingDaily.precipProbMax,
 					tempMax: matchingDaily.tempMax,
 					tempMin: matchingDaily.tempMin,
-					uvMax: matchingDaily.uvMax
+					uvMax: matchingDaily.uvMax,
+					sunrise: matchingDaily.sunrise,
+					sunset: matchingDaily.sunset
 				}
 			: {
 					...weather.daily,
@@ -125,6 +134,12 @@ export function buildDayWeatherSlice(
 			humidity: activeIndices.map((i) => weather.hourly.humidity[i]),
 			windSpeed: activeIndices.map((i) => weather.hourly.windSpeed[i]),
 			precipProb: activeIndices.map((i) => weather.hourly.precipProb[i]),
+			precipitation: weather.hourly.precipitation
+				? activeIndices.map((i) => weather.hourly.precipitation![i] ?? 0)
+				: undefined,
+			shortwaveRadiation: weather.hourly.shortwaveRadiation
+				? activeIndices.map((i) => weather.hourly.shortwaveRadiation![i] ?? 0)
+				: undefined,
 			uvIndex: activeIndices.map((i) => weather.hourly.uvIndex[i]),
 			weatherCode: activeIndices.map((i) => weather.hourly.weatherCode[i]),
 			isDay: activeIndices.map((i) => weather.hourly.isDay[i])
@@ -134,12 +149,22 @@ export function buildDayWeatherSlice(
 
 /**
  * Returns the last device-local calendar date (YYYY-MM-DD) covered by Capacitor local
- * notifications (including the Day-15 refresh reminder) so Android WorkManager compares
- * dates in the exact same device timezone and takes over cleanly on Day 16+.
+ * notifications (including the Day-15 refresh reminder).
  */
 export function getCoveredUntilDate(scheduleItems: ScheduledOutfitNotification[]): string {
 	if (scheduleItems.length === 0) return '';
 	return formatLocalDateKey(scheduleItems[scheduleItems.length - 1].scheduledAt);
+}
+
+/**
+ * Computes a deterministic notification ID from a YYYY-MM-DD calendar date so Android's
+ * daily fresh WorkManager alert cleanly replaces that exact day's offline fallback alarm
+ * with zero duplicates.
+ */
+export function notificationIdForDate(dateStr: string): number {
+	const parts = parseIsoDateParts(dateStr);
+	if (!parts) return 7001;
+	return parts.year * 10000 + parts.month * 100 + parts.day;
 }
 
 /**
@@ -149,7 +174,7 @@ export function getCoveredUntilDate(scheduleItems: ScheduledOutfitNotification[]
  */
 export function buildDailyNotificationSchedule(
 	weather: WeatherData,
-	prefs: RecommendationPreferences,
+	prefs: RecommendationPreferences & Partial<Pick<Preferences, 'schedulePreset' | 'customWindowStart' | 'customWindowEnd'>>,
 	notificationTime: string,
 	locationName: string | null,
 	now: Date = new Date()
@@ -165,12 +190,20 @@ export function buildDailyNotificationSchedule(
 		.filter((day) => diffCalendarDays(liveCityToday, day.date) >= 0)
 		.slice(0, FORECAST_NOTIFICATION_HORIZON_DAYS);
 
+	const customWin =
+		prefs.schedulePreset && prefs.schedulePreset !== 'now'
+			? resolveScheduleWindow({
+					schedulePreset: prefs.schedulePreset,
+					customWindowStart: prefs.customWindowStart ?? 8,
+					customWindowEnd: prefs.customWindowEnd ?? 18
+				})
+			: null;
+
 	for (let i = 0; i < forecastDays.length; i++) {
 		const day = forecastDays[i];
 		const parts = parseIsoDateParts(day.date);
 		if (!parts) continue;
 
-		// Schedule at the user's chosen local clock time on the corresponding upcoming day
 		const relativeOffset = diffCalendarDays(liveCityToday, day.date);
 		if (relativeOffset < 0) continue;
 
@@ -184,10 +217,9 @@ export function buildDailyNotificationSchedule(
 			0
 		);
 
-		// Skip if today's notification time has already passed
 		if (scheduledAt.getTime() <= now.getTime()) continue;
 
-		const daySlice = buildDayWeatherSlice(weather, day.date, hours);
+		const daySlice = buildDayWeatherSlice(weather, day.date, hours, customWin);
 		if (!daySlice) continue;
 
 		const rec = getRecommendation(daySlice, prefs, undefined, 'day');
@@ -203,7 +235,7 @@ export function buildDailyNotificationSchedule(
 		const tempRange = `${minDisp}–${maxDisp}${unitSym}`;
 
 		results.push({
-			id: 100 + i,
+			id: notificationIdForDate(formatLocalDateKey(scheduledAt)),
 			dateStr: day.date,
 			scheduledAt,
 			title: `${dayLabel} (${tempRange})${locSuffix}`,
@@ -211,7 +243,6 @@ export function buildDailyNotificationSchedule(
 		});
 	}
 
-	// Failsafe renewal nudge on Day 15 right after the forecast window
 	if (results.length > 0) {
 		const lastItem = results[results.length - 1];
 		const lastDate = lastItem.scheduledAt;
@@ -268,6 +299,9 @@ export function buildScheduleSignature(
 		prefs.unitSystem,
 		prefs.sensitivity,
 		prefs.activityProfile,
+		prefs.schedulePreset,
+		prefs.customWindowStart,
+		prefs.customWindowEnd,
 		prefs.shortsTemp,
 		prefs.sweaterTemp,
 		prefs.jacketTemp,

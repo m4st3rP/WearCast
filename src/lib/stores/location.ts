@@ -24,6 +24,7 @@ export const QUICK_CITIES: SavedCity[] = [
 ];
 
 const SEARCH_TIMEOUT_MS = 10_000;
+const REVERSE_GEO_TIMEOUT_MS = 5_000;
 
 const defaultLocation: LocationState = {
 	lat: QUICK_CITIES[0].lat,
@@ -102,8 +103,54 @@ function upsertSavedCity(existing: SavedCity[], city: SavedCity): SavedCity[] {
 }
 
 /**
- * Requests browser/device GPS location and resolves to `true` on success or `false` on error,
- * allowing dialogs to keep errors visible in place before closing.
+ * Resolves GPS coordinates into a human-readable city and region name using BigDataCloud's
+ * keyless client reverse-geocoding API, gracefully falling back to formatted coordinates offline.
+ */
+async function reverseGeocodeCoordinates(
+	lat: number,
+	lon: number
+): Promise<{ name: string; country: string }> {
+	const fallback = {
+		name: 'Current Location',
+		country: `${lat.toFixed(2)}, ${lon.toFixed(2)}`
+	};
+
+	const controller = new AbortController();
+	const timeoutId = setTimeout(() => controller.abort(), REVERSE_GEO_TIMEOUT_MS);
+
+	try {
+		const url = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lon)}&localityLanguage=en`;
+		const res = await fetch(url, { signal: controller.signal });
+		if (!res.ok) return fallback;
+		const data = await res.json();
+		const placeName =
+			(typeof data.city === 'string' && data.city.trim()) ||
+			(typeof data.locality === 'string' && data.locality.trim()) ||
+			(typeof data.principalSubdivision === 'string' && data.principalSubdivision.trim()) ||
+			'';
+		if (!placeName) return fallback;
+
+		const regionParts = [
+			data.principalSubdivision && data.principalSubdivision !== placeName
+				? String(data.principalSubdivision).trim()
+				: '',
+			data.countryName ? String(data.countryName).trim() : ''
+		].filter(Boolean);
+
+		return {
+			name: placeName,
+			country: regionParts.join(', ') || fallback.country
+		};
+	} catch {
+		return fallback;
+	} finally {
+		clearTimeout(timeoutId);
+	}
+}
+
+/**
+ * Requests browser/device GPS location, reverse-geocodes it to a real city name when online,
+ * and resolves to `true` on success or `false` on error.
  */
 export function requestLocation(): Promise<boolean> {
 	if (!browser || !('geolocation' in navigator)) {
@@ -119,12 +166,13 @@ export function requestLocation(): Promise<boolean> {
 
 	return new Promise<boolean>((resolve) => {
 		navigator.geolocation.getCurrentPosition(
-			(position) => {
+			async (position) => {
 				const lat = Math.round(position.coords.latitude * 1000) / 1000;
 				const lon = Math.round(position.coords.longitude * 1000) / 1000;
+				const resolvedPlace = await reverseGeocodeCoordinates(lat, lon);
 				const gpsCity: SavedCity = {
-					name: 'Current Location',
-					country: `${lat.toFixed(2)}, ${lon.toFixed(2)}`,
+					name: resolvedPlace.name,
+					country: resolvedPlace.country,
 					lat,
 					lon
 				};
@@ -157,12 +205,12 @@ export function requestLocation(): Promise<boolean> {
 let activeSearchId = 0;
 let activeSearchController: AbortController | null = null;
 
-export async function searchLocation(query: string) {
+export async function searchLocation(query: string, options: { silentEmpty?: boolean } = {}) {
 	const trimmed = query.trim();
 	if (!trimmed) {
 		location.update((l) => ({
 			...l,
-			error: 'Enter a city name to search.',
+			error: options.silentEmpty ? null : 'Enter a city name to search.',
 			searchResults: null,
 			loading: false
 		}));
@@ -254,6 +302,23 @@ export function setLocationManual(name: string, lat: number, lon: number, countr
 		searchResults: null,
 		savedCities: upsertSavedCity(l.savedCities, { name, country, lat, lon })
 	}));
+}
+
+export function pinSavedCity(city: SavedCity) {
+	location.update((l) => ({
+		...l,
+		savedCities: upsertSavedCity(l.savedCities, city)
+	}));
+}
+
+export function removeSavedCity(city: SavedCity) {
+	location.update((l) => {
+		const remaining = l.savedCities.filter((c) => !isSameCity(c, city));
+		return {
+			...l,
+			savedCities: remaining
+		};
+	});
 }
 
 export function clearSearchResults() {

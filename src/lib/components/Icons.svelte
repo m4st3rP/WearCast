@@ -19,7 +19,13 @@
 		| 'close'
 		| 'compass'
 		| 'home'
-		| 'chevron-down';
+		| 'chevron-down'
+		| 'trash'
+		| 'star'
+		| 'undo'
+		| 'suitcase'
+		| 'clock'
+		| 'copy';
 
 	let {
 		name,
@@ -159,5 +165,24 @@
 		<polyline points="9 22 9 12 15 12 15 22" />
 	{:else if name === 'chevron-down'}
 		<path d="m6 9 6 6 6-6" />
+	{:else if name === 'trash'}
+		<path d="M3 6h18" />
+		<path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+		<path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+	{:else if name === 'star'}
+		<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+	{:else if name === 'undo'}
+		<path d="M3 7v6h6" />
+		<path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
+	{:else if name === 'suitcase'}
+		<path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+		<rect width="16" height="13" x="4" y="7" rx="2" />
+		<path d="M10 12h4" />
+	{:else if name === 'clock'}
+		<circle cx="12" cy="12" r="10" />
+		<polyline points="12 6 12 12 16 14" />
+	{:else if name === 'copy'}
+		<rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+		<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
 	{/if}
 </svg>

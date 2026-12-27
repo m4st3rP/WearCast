@@ -10,6 +10,7 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import androidx.core.content.ContextCompat;
 import androidx.work.Constraints;
+import androidx.work.Data;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
@@ -31,6 +32,7 @@ public class WearCastNativePlugin extends Plugin {
 
     public static final String PREFS_NAME = "wearcast_bg_config";
     public static final String UNIQUE_WORK_NAME = "wearcast_daily_outfit_worker";
+    public static final String WIDGET_REFRESH_WORK_NAME = "wearcast_widget_refresh_once";
 
     /**
      * Reads a double preference persisted as a canonical String (avoiding float precision drift)
@@ -63,6 +65,9 @@ public class WearCastNativePlugin extends Plugin {
         String unitSystem = call.getString("unitSystem", "metric");
         double sensitivity = call.getDouble("sensitivity", 0.0);
         String activityProfile = call.getString("activityProfile", "casual");
+        String schedulePreset = call.getString("schedulePreset", "now");
+        int customWindowStart = call.getInt("customWindowStart", 8);
+        int customWindowEnd = call.getInt("customWindowEnd", 18);
         double shortsTemp = call.getDouble("shortsTemp", 22.0);
         double sweaterTemp = call.getDouble("sweaterTemp", 19.0);
         double jacketTemp = call.getDouble("jacketTemp", 14.0);
@@ -81,6 +86,9 @@ public class WearCastNativePlugin extends Plugin {
             .putString("unitSystem", unitSystem)
             .putString("sensitivity", Double.toString(sensitivity))
             .putString("activityProfile", activityProfile)
+            .putString("schedulePreset", schedulePreset)
+            .putInt("customWindowStart", customWindowStart)
+            .putInt("customWindowEnd", customWindowEnd)
             .putString("shortsTemp", Double.toString(shortsTemp))
             .putString("sweaterTemp", Double.toString(sweaterTemp))
             .putString("jacketTemp", Double.toString(jacketTemp))
@@ -99,17 +107,45 @@ public class WearCastNativePlugin extends Plugin {
             return;
         }
 
-        // External sync replaces any stale queued work with the updated schedule
-        long initialDelayMs = scheduleNextWorkerRun(
+        // Schedule fresh daily morning worker (deduplicates with Capacitor's offline 14-day fallback)
+        long initialDelayMs = scheduleNextDailyWorkerRun(
             context,
             notificationTime,
-            coveredUntilDate,
             ExistingWorkPolicy.REPLACE
         );
 
         JSObject result = new JSObject();
         result.put("scheduled", true);
         result.put("nextRunHours", Math.round((initialDelayMs / 3600000.0) * 10.0) / 10.0);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void syncWidgetData(PluginCall call) {
+        Context context = getContext();
+        String cityName = call.getString("cityName", "WearCast");
+        String conditionLabel = call.getString("conditionLabel", "Daily Forecast");
+        String tops = call.getString("tops", "Open WearCast for outfit");
+        String bottoms = call.getString("bottoms", "");
+        String feltTempText = call.getString("feltTempText", "");
+        String tempRangeText = call.getString("tempRangeText", "");
+        String alertText = call.getString("alertText", "");
+        String updatedAt = call.getString("updatedAt", "");
+
+        WearCastWidgetProvider.saveAndRefreshWidget(
+            context,
+            cityName,
+            conditionLabel,
+            tops,
+            bottoms,
+            feltTempText,
+            tempRangeText,
+            alertText,
+            updatedAt
+        );
+
+        JSObject result = new JSObject();
+        result.put("updated", true);
         call.resolve(result);
     }
 
@@ -230,22 +266,17 @@ public class WearCastNativePlugin extends Plugin {
     }
 
     /**
-     * Schedules a single OneTimeWorkRequest for the exact morning of the first uncovered
-     * calendar day (coveredUntilDate + 1 day), avoiding 14 days of wasted wakeups and
-     * eliminating PeriodicWorkRequest clock drift across DST and Doze mode.
-     *
-     * Callers inside DailyWeatherWorker MUST pass ExistingWorkPolicy.APPEND_OR_REPLACE so
-     * the currently running worker does not cancel itself mid-execution.
+     * Schedules a single OneTimeWorkRequest for the next daily morning occurrence of
+     * notificationTime so fresh live weather is fetched every morning without PeriodicWorkRequest
+     * clock drift across DST or Doze mode.
      */
-    public static long scheduleNextWorkerRun(
+    public static long scheduleNextDailyWorkerRun(
         Context context,
         String notificationTime,
-        String coveredUntilDate,
         ExistingWorkPolicy policy
     ) {
-        long delayMs = WearCastEngine.computeNextUncoveredDelayMs(
+        long delayMs = WearCastEngine.computeNextDailyDelayMs(
             notificationTime,
-            coveredUntilDate,
             System.currentTimeMillis(),
             TimeZone.getDefault()
         );
@@ -261,5 +292,41 @@ public class WearCastNativePlugin extends Plugin {
 
         WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request);
         return delayMs;
+    }
+
+    /**
+     * Triggers an immediate one-off background fetch to refresh the Home Screen Widget.
+     */
+    public static void triggerImmediateWidgetRefresh(Context context) {
+        Constraints constraints = new Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build();
+
+        Data inputData = new Data.Builder()
+            .putBoolean(DailyWeatherWorker.KEY_WIDGET_ONLY, true)
+            .build();
+
+        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(DailyWeatherWorker.class)
+            .setConstraints(constraints)
+            .setInputData(inputData)
+            .build();
+
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            WIDGET_REFRESH_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            request
+        );
+    }
+
+    /**
+     * Legacy compatibility entry point forwarding to daily scheduling.
+     */
+    public static long scheduleNextWorkerRun(
+        Context context,
+        String notificationTime,
+        String coveredUntilDate,
+        ExistingWorkPolicy policy
+    ) {
+        return scheduleNextDailyWorkerRun(context, notificationTime, policy);
     }
 }

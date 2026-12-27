@@ -33,14 +33,17 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Self-rescheduling Android WorkManager worker that takes over on Day 16+ (after the
- * 14-day Capacitor forecast alarms and Day-15 renewal reminder) so daily morning outfit
- * notifications keep arriving accurately without 24-hour periodic clock drift.
+ * Daily self-rescheduling Android WorkManager worker that fetches live morning weather
+ * from Open-Meteo at the user's configured notificationTime, posts a fresh outfit alert
+ * using a deterministic date-based ID (cleanly replacing that day's offline fallback
+ * Capacitor alarm with zero duplicates), and refreshes the Android Home Screen Widget.
+ *
+ * Also supports one-off widget-only refreshes triggered from the widget's refresh button.
  */
 public class DailyWeatherWorker extends Worker {
 
+    public static final String KEY_WIDGET_ONLY = "widget_only";
     private static final String CHANNEL_ID = "wearcast-daily";
-    private static final int DAILY_WORKER_NOTIFICATION_ID = 7001;
     private static final int MAX_RETRY_ATTEMPTS = 3;
 
     private static final class HttpStatusException extends IOException {
@@ -75,36 +78,16 @@ public class DailyWeatherWorker extends Worker {
             Context.MODE_PRIVATE
         );
 
-        if (!prefs.getBoolean("enabled", false)) {
+        boolean widgetOnly = getInputData().getBoolean(KEY_WIDGET_ONLY, false);
+        boolean notificationsEnabled = prefs.getBoolean("enabled", false);
+
+        if (!widgetOnly && !notificationsEnabled) {
             return Result.success();
         }
 
         String notificationTime = prefs.getString("notificationTime", "07:00");
-        String coveredUntil = prefs.getString("coveredUntilDate", "");
         SimpleDateFormat isoDay = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
         String todayStr = isoDay.format(new Date());
-
-        // Avoid duplicate alerts on days already covered by Capacitor alarms (Days 1-15)
-        if (coveredUntil != null && !coveredUntil.isEmpty() && todayStr.compareTo(coveredUntil) <= 0) {
-            WearCastNativePlugin.scheduleNextWorkerRun(
-                context,
-                notificationTime,
-                coveredUntil,
-                ExistingWorkPolicy.APPEND_OR_REPLACE
-            );
-            return Result.success();
-        }
-
-        // Skip network fetch if OS notification permission is currently revoked, but keep the chain alive
-        if (!hasNotificationPermission(context)) {
-            WearCastNativePlugin.scheduleNextWorkerRun(
-                context,
-                notificationTime,
-                todayStr,
-                ExistingWorkPolicy.APPEND_OR_REPLACE
-            );
-            return Result.success();
-        }
 
         double lat;
         double lon;
@@ -128,6 +111,16 @@ public class DailyWeatherWorker extends Worker {
         boolean isMetric = !"imperial".equals(unitSystem);
         int targetHour = WearCastNativePlugin.parseNotificationHour(notificationTime);
 
+        String schedulePreset = prefs.getString("schedulePreset", "now");
+        int customStart = prefs.getInt("customWindowStart", 8);
+        int customEnd = prefs.getInt("customWindowEnd", 18);
+        int[] windowHours = WearCastEngine.resolveScheduleWindowHours(
+            schedulePreset,
+            customStart,
+            customEnd,
+            targetHour
+        );
+
         // Thresholds are persisted canonically in °C as exact decimal strings
         WearCastEngine.OutfitConfig config = new WearCastEngine.OutfitConfig(
             WearCastNativePlugin.readDoublePref(prefs, "shortsTemp", 22.0),
@@ -150,11 +143,11 @@ public class DailyWeatherWorker extends Worker {
                 .appendQueryParameter("longitude", String.format(Locale.US, "%.4f", lon))
                 .appendQueryParameter(
                     "hourly",
-                    "temperature_2m,relative_humidity_2m,wind_speed_10m,shortwave_radiation,precipitation_probability,uv_index,is_day"
+                    "temperature_2m,relative_humidity_2m,wind_speed_10m,shortwave_radiation,precipitation_probability,precipitation,uv_index,weather_code,is_day"
                 )
                 .appendQueryParameter(
                     "daily",
-                    "temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+                    "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
                 )
                 .appendQueryParameter("forecast_days", "1")
                 .appendQueryParameter("timezone", "auto")
@@ -171,28 +164,39 @@ public class DailyWeatherWorker extends Worker {
             JSONArray winds = hourly.getJSONArray("wind_speed_10m");
             JSONArray solars = hourly.getJSONArray("shortwave_radiation");
             JSONArray precipProbs = hourly.getJSONArray("precipitation_probability");
+            JSONArray precips = hourly.optJSONArray("precipitation");
             JSONArray uvs = hourly.getJSONArray("uv_index");
+            JSONArray weatherCodes = hourly.optJSONArray("weather_code");
             JSONArray isDays = hourly.getJSONArray("is_day");
 
-            int startHour = Math.min(20, Math.max(6, targetHour));
+            int startHour = windowHours[0];
+            int endHour = windowHours[1];
+
             List<Integer> wakingHours = new ArrayList<>();
             List<Double> wakingUtcIs = new ArrayList<>();
             List<Integer> wakingPrecips = new ArrayList<>();
+            List<Double> wakingPrecipMms = new ArrayList<>();
             List<Double> wakingWinds = new ArrayList<>();
             List<Double> wakingUvs = new ArrayList<>();
+            List<Integer> wakingCodes = new ArrayList<>();
             List<Boolean> wakingIsDays = new ArrayList<>();
+
             int maxPrecip = 0;
+            double maxPrecipMm = 0.0;
             double maxWind = 0.0;
             double maxDayUv = 0.0;
+            int heavyCode = -1;
 
             for (int i = 0; i < times.length(); i++) {
                 String t = times.optString(i, "");
                 int hour = extractHour(t);
-                if (hour < startHour || hour > 22) continue;
+                if (hour < startHour || hour > endHour) continue;
 
                 double windKmh = winds.optDouble(i, 8.0);
                 int precip = (int) Math.round(precipProbs.optDouble(i, 0.0));
+                double precipMm = precips != null ? precips.optDouble(i, 0.0) : 0.0;
                 double uv = uvs.optDouble(i, 0.0);
+                int code = weatherCodes != null ? weatherCodes.optInt(i, 2) : 2;
                 boolean isDay = isDays.optInt(i, 1) == 1;
 
                 double utciC = WearCastEngine.calculateUtciCelsius(
@@ -205,14 +209,20 @@ public class DailyWeatherWorker extends Worker {
                 wakingHours.add(hour);
                 wakingUtcIs.add(utciC);
                 wakingPrecips.add(precip);
+                wakingPrecipMms.add(precipMm);
                 wakingWinds.add(windKmh);
                 wakingUvs.add(uv);
+                wakingCodes.add(code);
                 wakingIsDays.add(isDay);
 
                 maxPrecip = Math.max(maxPrecip, precip);
+                maxPrecipMm = Math.max(maxPrecipMm, precipMm);
                 maxWind = Math.max(maxWind, windKmh);
                 if (isDay) {
                     maxDayUv = Math.max(maxDayUv, uv);
+                }
+                if (heavyCode == -1 && WearCastEngine.isHeavyPrecipCode(code)) {
+                    heavyCode = code;
                 }
             }
 
@@ -220,29 +230,41 @@ public class DailyWeatherWorker extends Worker {
             int[] hourArr = new int[n];
             double[] utciArr = new double[n];
             int[] precipArr = new int[n];
+            double[] precipMmArr = new double[n];
             double[] windArr = new double[n];
             double[] uvArr = new double[n];
+            int[] codeArr = new int[n];
             boolean[] isDayArr = new boolean[n];
             for (int i = 0; i < n; i++) {
                 hourArr[i] = wakingHours.get(i);
                 utciArr[i] = wakingUtcIs.get(i);
                 precipArr[i] = wakingPrecips.get(i);
+                precipMmArr[i] = wakingPrecipMms.get(i);
                 windArr[i] = wakingWinds.get(i);
                 uvArr[i] = wakingUvs.get(i);
+                codeArr[i] = wakingCodes.get(i);
                 isDayArr[i] = wakingIsDays.get(i);
             }
             double representativeUtciC = WearCastEngine.computeRepresentativeDayUtci(utciArr);
 
             JSONArray maxTemps = daily.getJSONArray("temperature_2m_max");
             JSONArray minTemps = daily.getJSONArray("temperature_2m_min");
+            JSONArray dailyCodes = daily.optJSONArray("weather_code");
             double tempMaxC = maxTemps.optDouble(0, 18.0);
             double tempMinC = minTemps.optDouble(0, 10.0);
+            int dailyCode = dailyCodes != null ? dailyCodes.optInt(0, 2) : (n > 0 ? codeArr[0] : 2);
+
+            String dominantKind = WearCastEngine.resolveDominantPrecipKind(codeArr);
+            int repCode = heavyCode >= 0 ? heavyCode : dailyCode;
 
             WearCastEngine.OutfitResult outfit = WearCastEngine.evaluateOutfit(
                 representativeUtciC,
                 maxPrecip,
                 maxWind,
                 maxDayUv,
+                repCode,
+                maxPrecipMm,
+                "none".equals(dominantKind) ? null : dominantKind,
                 config
             );
 
@@ -254,6 +276,8 @@ public class DailyWeatherWorker extends Worker {
                 windArr,
                 uvArr,
                 isDayArr,
+                codeArr,
+                precipMmArr,
                 isMetric,
                 config
             );
@@ -261,57 +285,93 @@ public class DailyWeatherWorker extends Worker {
             double displayMin = isMetric ? tempMinC : (tempMinC * 9.0 / 5.0 + 32.0);
             double displayMax = isMetric ? tempMaxC : (tempMaxC * 9.0 / 5.0 + 32.0);
             String unitSym = isMetric ? "°C" : "°F";
+            String tempRange = String.format(
+                Locale.US,
+                "%d–%d%s",
+                Math.round(displayMin),
+                Math.round(displayMax),
+                unitSym
+            );
 
             String title = String.format(
                 Locale.US,
-                "Today's Outfit (%d–%d%s) · %s",
-                Math.round(displayMin),
-                Math.round(displayMax),
-                unitSym,
+                "Today's Outfit (%s) · %s",
+                tempRange,
                 locationName
             );
 
-            postNotification(context, title, body);
+            // Always refresh the Android Home Screen Widget with today's fresh forecast
+            String alertText = outfit.isFreezingPrecip
+                ? "Freezing rain — traction boots advised"
+                : outfit.isSnowing
+                    ? String.format(Locale.US, "Snow %d%% · %s", maxPrecip, outfit.footwear)
+                    : outfit.isRaining && outfit.isUmbrellaUnsafeWind
+                        ? "Windy rain — hooded shell, skip umbrella"
+                        : outfit.isRaining
+                            ? String.format(Locale.US, "Rain %d%% · %s", maxPrecip, outfit.footwear)
+                            : !outfit.accessories.isEmpty()
+                                ? "Bring: " + String.join(", ", outfit.accessories)
+                                : outfit.footwear;
 
-            // Append tomorrow's run without cancelling the currently executing worker
-            WearCastNativePlugin.scheduleNextWorkerRun(
+            SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm", Locale.US);
+            WearCastWidgetProvider.saveAndRefreshWidget(
                 context,
-                notificationTime,
-                todayStr,
-                ExistingWorkPolicy.APPEND_OR_REPLACE
+                locationName,
+                WearCastEngine.getConditionLabel(dailyCode),
+                outfit.tops,
+                outfit.bottoms,
+                "Feels " + WearCastEngine.formatTempFromCelsius(outfit.perceivedUtciC, isMetric),
+                tempRange,
+                alertText,
+                timeFmt.format(new Date())
             );
+
+            if (!widgetOnly && notificationsEnabled && hasNotificationPermission(context)) {
+                int notificationId = WearCastEngine.notificationIdForDate(todayStr);
+                postNotification(context, notificationId, title, body);
+            }
+
+            if (!widgetOnly) {
+                // Schedule tomorrow's fresh morning run without cancelling this executing worker
+                WearCastNativePlugin.scheduleNextDailyWorkerRun(
+                    context,
+                    notificationTime,
+                    ExistingWorkPolicy.APPEND_OR_REPLACE
+                );
+            }
             return Result.success();
         } catch (HttpStatusException e) {
-            // Do not infinitely retry client errors (4xx); retry transient 5xx up to limit
             if (e.statusCode >= 500 && getRunAttemptCount() < MAX_RETRY_ATTEMPTS) {
                 return Result.retry();
             }
-            WearCastNativePlugin.scheduleNextWorkerRun(
-                context,
-                notificationTime,
-                todayStr,
-                ExistingWorkPolicy.APPEND_OR_REPLACE
-            );
+            if (!widgetOnly) {
+                WearCastNativePlugin.scheduleNextDailyWorkerRun(
+                    context,
+                    notificationTime,
+                    ExistingWorkPolicy.APPEND_OR_REPLACE
+                );
+            }
             return Result.failure();
         } catch (JSONException e) {
-            // Permanent payload parse error — schedule tomorrow instead of tight retry loop
-            WearCastNativePlugin.scheduleNextWorkerRun(
-                context,
-                notificationTime,
-                todayStr,
-                ExistingWorkPolicy.APPEND_OR_REPLACE
-            );
+            if (!widgetOnly) {
+                WearCastNativePlugin.scheduleNextDailyWorkerRun(
+                    context,
+                    notificationTime,
+                    ExistingWorkPolicy.APPEND_OR_REPLACE
+                );
+            }
             return Result.failure();
         } catch (IOException e) {
             if (getRunAttemptCount() < MAX_RETRY_ATTEMPTS) {
                 return Result.retry();
             }
-            WearCastNativePlugin.scheduleNextWorkerRun(
-                context,
-                notificationTime,
-                todayStr,
-                ExistingWorkPolicy.APPEND_OR_REPLACE
-            );
+            if (!widgetOnly) {
+                WearCastNativePlugin.scheduleNextDailyWorkerRun(
+                    context,
+                    notificationTime,
+                    ExistingWorkPolicy.APPEND_OR_REPLACE
+                );
+            }
             return Result.failure();
         }
     }
@@ -353,7 +413,7 @@ public class DailyWeatherWorker extends Worker {
         }
     }
 
-    private void postNotification(Context context, String title, String body) {
+    private void postNotification(Context context, int notificationId, String title, String body) {
         if (!hasNotificationPermission(context)) {
             return;
         }
@@ -389,6 +449,6 @@ public class DailyWeatherWorker extends Worker {
             .setAutoCancel(true)
             .setContentIntent(contentIntent);
 
-        NotificationManagerCompat.from(context).notify(DAILY_WORKER_NOTIFICATION_ID, builder.build());
+        NotificationManagerCompat.from(context).notify(notificationId, builder.build());
     }
 }

@@ -4,9 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import goldenVectors from './golden-vectors.json' with { type: 'json' };
 import {
+	calculateUtciBreakdown,
 	calculateUtciCelsius,
+	classifyPrecipKind,
 	formatTempDeltaFromCelsius,
 	formatTempFromCelsius,
+	formatUtciBreakdown,
 	getThermalBand
 } from './utci';
 import {
@@ -33,18 +36,28 @@ import {
 	FORECAST_NOTIFICATION_HORIZON_DAYS,
 	getCoveredUntilDate,
 	isSchedulableForecastForLocation,
+	notificationIdForDate,
 	REFRESH_REMINDER_ID
 } from './schedule';
 import {
 	applyThresholdUpdate,
+	clampScheduleHours,
 	defaultPreferences,
 	isValidTime,
 	resetThresholdsPreservingDelivery,
+	resolveScheduleWindow,
 	sanitizePreferences
 } from './preferences-model';
 import { isSameCity, mergeCityLists } from './city-match';
 import { findCachedCityWeather, upsertCachedCityEntry } from './weather-cache';
 import { wrapWindowFetchAssignments } from './safe-fetch-transform';
+import {
+	appendCalibrationEntry,
+	classifyConditionBucket,
+	deriveCalibrationInsight,
+	removeCalibrationEntry
+} from './calibration';
+import { formatPackingListAsText, generatePackingList } from './packing';
 
 const basePrefs: RecommendationPreferences = {
 	shortsTemp: 22,
@@ -95,7 +108,9 @@ test('outfit recommendations match shared golden vectors and canonical SI format
 				utci: vec.utciC,
 				precipProb: vec.precipProb,
 				windSpeed: vec.windKmh,
-				uvIndex: vec.uvIndex
+				uvIndex: vec.uvIndex,
+				weatherCode: vec.weatherCode,
+				precipMm: vec.precipMm
 			},
 			{
 				...basePrefs,
@@ -105,6 +120,13 @@ test('outfit recommendations match shared golden vectors and canonical SI format
 		);
 		assert.equal(rec.tops, vec.expectedTops, `${vec.name} tops mismatch`);
 		assert.equal(rec.bottoms, vec.expectedBottoms, `${vec.name} bottoms mismatch`);
+		if (typeof vec.expectedHasUmbrella === 'boolean') {
+			assert.equal(
+				rec.accessories.includes('Compact Umbrella'),
+				vec.expectedHasUmbrella,
+				`${vec.name} umbrella expectation mismatch`
+			);
+		}
 	}
 
 	// Canonical SI thresholds produce identical outfits regardless of display unitSystem
@@ -595,4 +617,158 @@ test('seasonal offline estimate reflects hemisphere and season', () => {
 		sydneyJan.daily.tempMax > sydneyJul.daily.tempMax + 8,
 		`Expected January (${sydneyJan.daily.tempMax}°C) >> July (${sydneyJul.daily.tempMax}°C) in Sydney`
 	);
+});
+
+test('UTCI breakdown attributes wind, sun, and humidity deltas and matches calculateUtciCelsius', () => {
+	const windySunny = calculateUtciBreakdown(12, 55, 32, 620);
+	const scalar = calculateUtciCelsius(12, 55, 32, 620);
+	assert.equal(windySunny.utciC, scalar);
+	assert.ok(windySunny.windEffectC < -2, 'Expected negative wind chill delta');
+	assert.ok(windySunny.radiationEffectC > 1, 'Expected positive solar warming delta');
+
+	const summaryMetric = formatUtciBreakdown(windySunny, 'metric');
+	assert.match(summaryMetric, /Wind [−-]\d+°C/);
+	assert.match(summaryMetric, /Sun \+\d+°C/);
+
+	const summaryImperial = formatUtciBreakdown(windySunny, 'imperial');
+	assert.match(summaryImperial, /°F/);
+});
+
+test('snow, freezing rain, heavy rain, and high-wind gusts adapt outerwear, footwear, and umbrella advice', () => {
+	assert.equal(classifyPrecipKind(73), 'snow');
+	assert.equal(classifyPrecipKind(67), 'freezing');
+	assert.equal(classifyPrecipKind(63), 'rain');
+	assert.equal(classifyPrecipKind(1), 'none');
+
+	// Freezing rain (WMO 67): high-traction boots, insulated waterproof coat, NO umbrella
+	const freezingRain = getPointRecommendation(
+		{ utci: 0, precipProb: 85, windSpeed: 18, weatherCode: 67, precipMm: 2.0 },
+		basePrefs
+	);
+	assert.equal(freezingRain.isFreezingPrecip, true);
+	assert.equal(freezingRain.footwear, 'High-Traction Waterproof Boots');
+	assert.equal(freezingRain.accessories.includes('Compact Umbrella'), false);
+	assert.ok(freezingRain.accessories.includes('Warm Gloves'));
+
+	// Heavy rain (WMO 65 / 5.5 mm/h): water-resistant pants, waterproof boots, hooded shell
+	const heavyRain = getPointRecommendation(
+		{ utci: 12, precipProb: 90, windSpeed: 18, weatherCode: 65, precipMm: 5.5 },
+		basePrefs
+	);
+	assert.equal(heavyRain.isHeavyPrecip, true);
+	assert.equal(heavyRain.bottoms, 'Water-Resistant Pants');
+	assert.equal(heavyRain.footwear, 'Waterproof Boots');
+	assert.match(heavyRain.tops, /Hooded Waterproof Shell/);
+
+	// High-wind rain (>= 35 km/h): skip umbrella even when rain is moderate
+	const windyRain = getPointRecommendation(
+		{ utci: 11, precipProb: 85, windSpeed: 42, weatherCode: 63, precipMm: 2.0 },
+		basePrefs
+	);
+	assert.equal(windyRain.isUmbrellaUnsafeWind, true);
+	assert.equal(windyRain.accessories.includes('Compact Umbrella'), false);
+	assert.match(windyRain.tops, /Hooded Waterproof Shell/);
+});
+
+test('custom out-of-house schedule windows slice day hours and produce deterministic date notification IDs', () => {
+	assert.deepEqual(clampScheduleHours(22, 10), { startHour: 22, endHour: 23 });
+	const workday = resolveScheduleWindow({
+		schedulePreset: 'workday',
+		customWindowStart: 9,
+		customWindowEnd: 17
+	});
+	assert.ok(workday !== null);
+	assert.equal(workday!.startHour, 8);
+	assert.equal(workday!.endHour, 18);
+	assert.equal(workday!.label, 'Workday');
+
+	const custom = resolveScheduleWindow({
+		schedulePreset: 'custom',
+		customWindowStart: 10,
+		customWindowEnd: 20
+	});
+	assert.ok(custom !== null);
+	assert.equal(custom!.startHour, 10);
+	assert.equal(custom!.endHour, 20);
+	assert.equal(custom!.shortRange, '10:00–20:00');
+
+	const weather = buildFallbackWeather(52.52, new Date('2026-06-15T06:00:00'), 13.405);
+	const eveningSlice = buildDayWeatherSlice(weather, weather.currentDate, 7, {
+		startHour: 17,
+		endHour: 23
+	})!;
+	assert.ok(eveningSlice.hourly.time.length >= 6);
+	assert.ok(
+		eveningSlice.hourly.time.every((t) => {
+			const h = Number(t.slice(11, 13));
+			return h >= 17 && h <= 23;
+		})
+	);
+
+	assert.equal(notificationIdForDate('2026-12-28'), 20261228);
+	assert.equal(notificationIdForDate('bad'), 7001);
+});
+
+test('trip packing list aggregates multi-day weather into categorized gear and text export', () => {
+	const weather = buildFallbackWeather(52.52, new Date('2026-01-15T08:00:00'), 13.405);
+	const startDate = weather.dailyDays[0].date;
+	const endDate = weather.dailyDays[3].date;
+	const snowDate = weather.dailyDays[1].date;
+	// Inject snowy hours on day 2 so buildDayWeatherSlice sees snow codes
+	for (let i = 0; i < weather.hourly.time.length; i++) {
+		if (weather.hourly.time[i].startsWith(snowDate)) {
+			weather.hourly.weatherCode[i] = 73;
+			weather.hourly.precipProb[i] = 85;
+			weather.hourly.utci[i] = -3;
+		}
+	}
+
+	const plan = generatePackingList(weather, basePrefs, startDate, endDate)!;
+	assert.ok(plan !== null);
+	assert.equal(plan.dayCount, 4);
+	assert.ok(plan.items.length >= 4);
+	assert.ok(plan.items.some((item) => item.category === 'footwear'));
+	assert.ok(plan.items.some((item) => /Snow|Traction|Insulated/i.test(item.label)));
+	assert.ok(plan.snowyDays >= 1);
+
+	const text = formatPackingListAsText(plan, 'Berlin');
+	assert.match(text, /WearCast Packing List — Berlin/);
+	assert.match(text, /\[ \]/);
+});
+
+test('calibration log classifies conditions, supports undo, and derives targeted advice', () => {
+	assert.equal(classifyConditionBucket(5, 30), 'cold-windy');
+	assert.equal(classifyConditionBucket(5, 8), 'cold-calm');
+	assert.equal(classifyConditionBucket(16, 10), 'mild');
+	assert.equal(classifyConditionBucket(26, 8), 'warm');
+
+	let log = appendCalibrationEntry([], {
+		id: 'cal-1',
+		timestamp: '2026-12-27T08:00:00.000Z',
+		verdict: 'cold',
+		deltaC: 0.5,
+		previousSensitivity: 0,
+		newSensitivity: 0.5,
+		conditionBucket: 'cold-windy',
+		utciC: 6,
+		windKmh: 30
+	});
+	log = appendCalibrationEntry(log, {
+		id: 'cal-2',
+		timestamp: '2026-12-27T09:00:00.000Z',
+		verdict: 'cold',
+		deltaC: 0.5,
+		previousSensitivity: 0.5,
+		newSensitivity: 1.0,
+		conditionBucket: 'cold-windy',
+		utciC: 4,
+		windKmh: 32
+	});
+	const insight = deriveCalibrationInsight(log);
+	assert.ok(insight !== null);
+	assert.match(insight!, /windy weather/i);
+
+	const undone = removeCalibrationEntry(log, 'cal-2');
+	assert.equal(undone.length, 1);
+	assert.equal(undone[0].id, 'cal-1');
 });

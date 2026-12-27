@@ -1,8 +1,12 @@
 <script lang="ts">
 	import {
 		preferences,
+		calibrationLog,
+		clearCalibrationLog,
 		setUnitSystem,
 		setActivityProfile,
+		setSchedulePreset,
+		setCustomScheduleWindow,
 		setNotificationsEnabled,
 		setNotificationTime,
 		setSensitivity,
@@ -11,8 +15,13 @@
 		updateThreshold,
 		THRESHOLD_BOUNDS_C,
 		type Preferences,
+		type SchedulePreset,
 		type ThresholdKey
 	} from '$lib/stores/preferences';
+	import {
+		deriveCalibrationInsight,
+		formatConditionBucket
+	} from '$lib/utils/calibration';
 	import { theme, type Theme } from '$lib/stores/theme';
 	import {
 		notificationStatus,
@@ -40,6 +49,14 @@
 		{ id: 'commute', label: 'Commute' },
 		{ id: 'active', label: 'Active' }
 	];
+	const scheduleOptions: Array<{ id: SchedulePreset; label: string }> = [
+		{ id: 'now', label: 'Now' },
+		{ id: 'commute', label: 'Commute' },
+		{ id: 'workday', label: 'Workday' },
+		{ id: 'evening', label: 'Evening' },
+		{ id: 'custom', label: 'Custom' }
+	];
+	const hourChoices = Array.from({ length: 24 }, (_, i) => i);
 
 	let unitSym = $derived($preferences.unitSystem === 'metric' ? '°C' : '°F');
 
@@ -73,6 +90,7 @@
 		formatTempDeltaFromCelsius(5, $preferences.unitSystem, { signed: true })
 	);
 
+	let calibrationInsight = $derived(deriveCalibrationInsight($calibrationLog));
 	let previewQueue = $derived($notificationStatus.upcoming.slice(0, 5));
 
 	let permissionLabel = $derived.by(() => {
@@ -101,6 +119,12 @@
 		if ($notificationStatus.ignoringBatteryOptimizations === false) return 'Optimized (May Delay)';
 		return 'Unknown';
 	});
+
+	let needsAndroidAttention = $derived(
+		$notificationStatus.platform === 'android' &&
+			($notificationStatus.exactAlarmState === 'denied' ||
+				$notificationStatus.ignoringBatteryOptimizations === false)
+	);
 
 	function updateUnit(target: Preferences['unitSystem']) {
 		setUnitSystem(target);
@@ -154,9 +178,9 @@
 	}
 
 	async function handleReschedule() {
-		testFeedback = 'Refreshing 14-day schedule...';
+		testFeedback = 'Refreshing daily schedule...';
 		await scheduleDailyNotification({ force: true });
-		testFeedback = `Schedule synced (${$notificationStatus.scheduledCount} alerts queued).`;
+		testFeedback = `Schedule synced (${$notificationStatus.scheduledCount} offline backup alerts queued).`;
 	}
 
 	function handleResetConfirm() {
@@ -172,6 +196,10 @@
 			month: 'short',
 			day: 'numeric'
 		});
+	}
+
+	function padHour(h: number): string {
+		return `${String(h).padStart(2, '0')}:00`;
 	}
 </script>
 
@@ -190,7 +218,7 @@
 	</div>
 
 	<div class="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
-		<!-- LEFT COLUMN: General & Notifications Reliability -->
+		<!-- LEFT COLUMN: General & Notifications -->
 		<div class="space-y-6 lg:col-span-6">
 			<!-- General Preferences -->
 			<section class="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#151B23]">
@@ -278,12 +306,73 @@
 						</div>
 					</div>
 
+					<!-- Default Out-of-House Window -->
+					<div class="space-y-2.5 border-t border-slate-100 pt-4 dark:border-slate-800">
+						<div>
+							<span class="block text-sm font-medium text-slate-800 dark:text-slate-200">
+								Out-of-House Window
+							</span>
+							<span class="text-xs text-slate-500 dark:text-slate-400">
+								Choose which hours WearCast dresses you for across Today, Outlook, and morning alerts.
+							</span>
+						</div>
+						<div class="flex flex-wrap gap-1.5">
+							{#each scheduleOptions as opt (opt.id)}
+								<button
+									type="button"
+									aria-pressed={$preferences.schedulePreset === opt.id}
+									onclick={() => setSchedulePreset(opt.id)}
+									class="min-h-[40px] rounded-xl border px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors {$preferences.schedulePreset ===
+									opt.id
+										? 'border-[#0F62FE] bg-[#0F62FE]/8 text-[#0F62FE] dark:border-[#60A5FA] dark:bg-[#60A5FA]/12 dark:text-[#60A5FA]'
+										: 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-300 dark:hover:bg-slate-800'}"
+								>
+									{opt.label}
+								</button>
+							{/each}
+						</div>
+						{#if $preferences.schedulePreset === 'custom'}
+							<div class="flex items-center gap-2 pt-1 text-xs">
+								<label for="settings-win-start" class="text-slate-500 dark:text-slate-400">From</label>
+								<select
+									id="settings-win-start"
+									value={$preferences.customWindowStart}
+									onchange={(e) => {
+										const start = Number(e.currentTarget.value);
+										setCustomScheduleWindow(start, Math.max(start + 1, $preferences.customWindowEnd));
+									}}
+									class="min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-100"
+								>
+									{#each hourChoices.slice(0, 23) as h (h)}
+										<option value={h}>{padHour(h)}</option>
+									{/each}
+								</select>
+								<label for="settings-win-end" class="text-slate-500 dark:text-slate-400">to</label>
+								<select
+									id="settings-win-end"
+									value={$preferences.customWindowEnd}
+									onchange={(e) => {
+										const end = Number(e.currentTarget.value);
+										setCustomScheduleWindow(Math.min($preferences.customWindowStart, end - 1), end);
+									}}
+									class="min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-100"
+								>
+									{#each hourChoices.slice(1) as h (h)}
+										<option value={h} disabled={h <= $preferences.customWindowStart}>
+											{padHour(h)}
+										</option>
+									{/each}
+								</select>
+							</div>
+						{/if}
+					</div>
+
 					<!-- In-App PWA Install Prompt -->
 					<PWAInstallButton />
 				</div>
 			</section>
 
-			<!-- Daily Notifications & Android Reliability -->
+			<!-- Daily Notifications (clean primary controls + collapsible diagnostics) -->
 			<section class="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#151B23]">
 				<div class="flex items-start justify-between gap-4">
 					<div>
@@ -291,7 +380,7 @@
 							Daily Notifications
 						</h2>
 						<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-							14-day forecast queue plus Day 16+ Android background WorkManager sync.
+							Fresh morning outfit alerts with offline backup coverage.
 						</p>
 					</div>
 					<button
@@ -328,7 +417,7 @@
 							/>
 						</div>
 
-						<!-- Test, Permission & Sync Controls -->
+						<!-- Primary Alert Actions -->
 						<div class="flex flex-wrap gap-2">
 							{#if $notificationStatus.permissionState === 'prompt'}
 								<button
@@ -354,26 +443,8 @@
 								class="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold whitespace-nowrap text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-200 dark:hover:bg-slate-800"
 							>
 								<Icons name="refresh" size={15} />
-								<span>Sync 14-Day Queue</span>
+								<span>Sync Schedule</span>
 							</button>
-							{#if $notificationStatus.platform === 'android' && $notificationStatus.exactAlarmState !== 'granted'}
-								<button
-									type="button"
-									onclick={openAndroidExactAlarmSettings}
-									class="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold whitespace-nowrap text-amber-950 transition-colors hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-200"
-								>
-									<span>Allow Exact Alarms</span>
-								</button>
-							{/if}
-							{#if $notificationStatus.platform === 'android'}
-								<button
-									type="button"
-									onclick={openAndroidBatterySettings}
-									class="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold whitespace-nowrap text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-200 dark:hover:bg-slate-800"
-								>
-									<span>Battery Settings</span>
-								</button>
-							{/if}
 						</div>
 
 						{#if testFeedback}
@@ -382,55 +453,12 @@
 							</p>
 						{/if}
 
-						<!-- Live Delivery Diagnostics -->
-						<div class="space-y-2 border-t border-slate-100 pt-4 text-xs dark:border-slate-800">
-							<p class="font-semibold text-slate-800 dark:text-slate-200">
-								Delivery Status & Permissions
-							</p>
-							<ul class="space-y-1.5 text-slate-600 dark:text-slate-400">
-								<li class="flex justify-between gap-2">
-									<span>Notification Permission</span>
-									<span class="font-medium text-slate-900 dark:text-slate-200">
-										{permissionLabel}
-									</span>
-								</li>
-								<li class="flex justify-between gap-2">
-									<span>Forecast Alarm Horizon</span>
-									<span class="font-mono font-medium text-slate-900 tabular-nums dark:text-slate-200">
-										{$notificationStatus.scheduledCount} alerts queued
-									</span>
-								</li>
-								<li class="flex justify-between gap-2">
-									<span>Day 16+ Background Worker</span>
-									<span class="font-medium text-slate-900 dark:text-slate-200">
-										{$notificationStatus.platform === 'android'
-											? $notificationStatus.backgroundWorkerActive
-												? 'WorkManager Scheduled'
-												: 'Not Scheduled'
-											: 'Android APK Only'}
-									</span>
-								</li>
-								<li class="flex justify-between gap-2">
-									<span>Exact Alarm Access</span>
-									<span class="font-medium text-slate-900 dark:text-slate-200">
-										{exactAlarmLabel}
-									</span>
-								</li>
-								<li class="flex justify-between gap-2">
-									<span>Battery Optimization</span>
-									<span class="font-medium text-slate-900 dark:text-slate-200">
-										{batteryOptLabel}
-									</span>
-								</li>
-							</ul>
-						</div>
-
 						<!-- Upcoming Queue Preview -->
 						{#if previewQueue.length > 0}
 							<div class="space-y-2.5 border-t border-slate-100 pt-4 dark:border-slate-800">
 								<div class="flex items-center justify-between text-xs">
 									<span class="font-semibold text-slate-800 dark:text-slate-200">
-										Upcoming Scheduled Alerts
+										Upcoming Alerts
 									</span>
 									<span class="font-mono text-slate-400 tabular-nums">
 										{$preferences.notificationTime} daily
@@ -455,12 +483,85 @@
 								</ul>
 							</div>
 						{/if}
+
+						<!-- Collapsible Delivery Diagnostics (keeps everyday Settings clean) -->
+						<details
+							open={needsAndroidAttention}
+							class="group border-t border-slate-100 pt-4 dark:border-slate-800"
+						>
+							<summary class="flex min-h-[40px] cursor-pointer list-none items-center justify-between gap-2 text-xs font-semibold text-slate-700 transition-colors hover:text-slate-950 dark:text-slate-300 dark:hover:text-white">
+								<span>Delivery Diagnostics & Permissions</span>
+								<span class="text-slate-400 transition-transform duration-200 group-open:rotate-180">
+									<Icons name="chevron-down" size={16} />
+								</span>
+							</summary>
+
+							<div class="mt-3 space-y-3 text-xs">
+								<ul class="space-y-1.5 text-slate-600 dark:text-slate-400">
+									<li class="flex justify-between gap-2">
+										<span>Notification Permission</span>
+										<span class="font-medium text-slate-900 dark:text-slate-200">
+											{permissionLabel}
+										</span>
+									</li>
+									<li class="flex justify-between gap-2">
+										<span>Offline Backup Queue</span>
+										<span class="font-mono font-medium text-slate-900 tabular-nums dark:text-slate-200">
+											{$notificationStatus.scheduledCount} alerts queued
+										</span>
+									</li>
+									<li class="flex justify-between gap-2">
+										<span>Daily Fresh Refresh Worker</span>
+										<span class="font-medium text-slate-900 dark:text-slate-200">
+											{$notificationStatus.platform === 'android'
+												? $notificationStatus.backgroundWorkerActive
+													? 'WorkManager Active (Daily)'
+													: 'Not Scheduled'
+												: 'Android APK Only'}
+										</span>
+									</li>
+									<li class="flex justify-between gap-2">
+										<span>Exact Alarm Access</span>
+										<span class="font-medium text-slate-900 dark:text-slate-200">
+											{exactAlarmLabel}
+										</span>
+									</li>
+									<li class="flex justify-between gap-2">
+										<span>Battery Optimization</span>
+										<span class="font-medium text-slate-900 dark:text-slate-200">
+											{batteryOptLabel}
+										</span>
+									</li>
+								</ul>
+
+								{#if $notificationStatus.platform === 'android'}
+									<div class="flex flex-wrap gap-2 pt-1">
+										{#if $notificationStatus.exactAlarmState !== 'granted'}
+											<button
+												type="button"
+												onclick={openAndroidExactAlarmSettings}
+												class="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-amber-950 transition-colors hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-200"
+											>
+												<span>Allow Exact Alarms</span>
+											</button>
+										{/if}
+										<button
+											type="button"
+											onclick={openAndroidBatterySettings}
+											class="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0D1117] dark:text-slate-200 dark:hover:bg-slate-800"
+										>
+											<span>Battery Settings</span>
+										</button>
+									</div>
+								{/if}
+							</div>
+						</details>
 					</div>
 				{/if}
 			</section>
 		</div>
 
-		<!-- RIGHT COLUMN: Thermal Sensitivity & UTCI Clothing Thresholds -->
+		<!-- RIGHT COLUMN: Thermal Sensitivity, Calibration History & UTCI Clothing Thresholds -->
 		<div class="space-y-6 lg:col-span-6">
 			<section class="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#151B23]">
 				<div class="flex items-start justify-between gap-3">
@@ -494,6 +595,46 @@
 						class="w-full cursor-pointer"
 					/>
 				</div>
+
+				{#if $calibrationLog.length > 0}
+					<div class="mt-4 rounded-xl bg-slate-50 px-3.5 py-3 text-xs dark:bg-[#0D1117]">
+						<div class="flex items-center justify-between gap-2">
+							<span class="font-semibold text-slate-700 dark:text-slate-200">
+								Comfort Log ({$calibrationLog.length})
+							</span>
+							<button
+								type="button"
+								onclick={clearCalibrationLog}
+								class="text-xs font-medium text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400"
+							>
+								Clear Log
+							</button>
+						</div>
+						{#if calibrationInsight}
+							<p class="mt-1 text-[#0F62FE] dark:text-[#60A5FA]">{calibrationInsight}</p>
+						{/if}
+						<ul class="mt-2 space-y-1 text-slate-500 dark:text-slate-400">
+							{#each $calibrationLog.slice(0, 3) as entry (entry.id)}
+								<li class="flex items-center justify-between gap-2">
+									<span>
+										{entry.verdict === 'cold'
+											? 'Too Cold'
+											: entry.verdict === 'warm'
+												? 'Too Warm'
+												: 'Just Right'}
+										· {formatConditionBucket(entry.conditionBucket)}
+									</span>
+									<span class="font-mono tabular-nums">
+										{formatTempDeltaFromCelsius(entry.newSensitivity, $preferences.unitSystem, {
+											signed: true,
+											allowHalf: true
+										})}
+									</span>
+								</li>
+							{/each}
+						</ul>
+					</div>
+				{/if}
 
 				<hr class="my-6 border-slate-100 dark:border-slate-800" />
 

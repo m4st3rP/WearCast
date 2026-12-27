@@ -9,6 +9,15 @@ export interface ThermalBand {
 	description: string;
 }
 
+export interface UtciBreakdown {
+	airTempC: number;
+	utciC: number;
+	totalDeltaC: number;
+	windEffectC: number;
+	radiationEffectC: number;
+	humidityEffectC: number;
+}
+
 export type WeatherIconKind =
 	| 'clear-day'
 	| 'clear-night'
@@ -20,10 +29,14 @@ export type WeatherIconKind =
 	| 'snow'
 	| 'storm';
 
+export type PrecipKind = 'none' | 'rain' | 'snow' | 'freezing';
+
 export interface WeatherCodeInfo {
 	label: string;
 	icon: WeatherIconKind;
 	isPrecipitating: boolean;
+	precipKind: PrecipKind;
+	isHeavyPrecip: boolean;
 }
 
 export function celsiusToFahrenheit(c: number): number {
@@ -90,23 +103,16 @@ function smoothPositive(x: number, smoothness: number): number {
 }
 
 /**
- * Smooth, C∞-continuous UTCI-calibrated biometeorological felt temperature estimator (°C)
- * from standard meteorological observations:
- * - tempC: 2m air temperature (°C)
- * - relativeHumidity: 2m relative humidity (0..100%)
- * - windSpeedKmh: 10m wind speed (km/h)
- * - shortwaveRadiation: surface solar irradiance (W/m², optional)
- *
- * Calibrated against UTCI reference tables across freezing-windy, mild-sunny, and hot-humid
- * regimes with zero piecewise step discontinuities. Identical math is mirrored in Android's
- * WearCastEngine.java and verified by shared golden test vectors.
+ * Computes the smooth C∞-continuous UTCI-calibrated felt temperature (°C) along with its
+ * individual physical contributors (wind chill/warming, solar/sky radiation, humidity load).
+ * Identical math is mirrored in Android's WearCastEngine.java and verified by golden vectors.
  */
-export function calculateUtciCelsius(
+export function calculateUtciBreakdown(
 	tempC: number,
 	relativeHumidity: number,
 	windSpeedKmh: number,
 	shortwaveRadiation = 0
-): number {
+): UtciBreakdown {
 	const t = Number.isFinite(tempC) ? Math.max(-50, Math.min(50, tempC)) : 15;
 	const rh = Math.max(5, Math.min(100, Number.isFinite(relativeHumidity) ? relativeHumidity : 50));
 	const windMs = Math.max(
@@ -146,8 +152,72 @@ export function calculateUtciCelsius(
 	const dampExcess = smoothPositive(rh - 75, 25);
 	const coldHumidity = -0.028 * coldGate * dampExcess;
 
-	const utci = t + radiationEffect + windEffect + warmHumidity + coldHumidity;
-	return round1(utci);
+	const humidityEffect = warmHumidity + coldHumidity;
+	const utci = round1(t + radiationEffect + windEffect + humidityEffect);
+
+	return {
+		airTempC: round1(t),
+		utciC: utci,
+		totalDeltaC: round1(utci - t),
+		windEffectC: round1(windEffect),
+		radiationEffectC: round1(radiationEffect),
+		humidityEffectC: round1(humidityEffect)
+	};
+}
+
+/**
+ * Smooth, C∞-continuous UTCI-calibrated biometeorological felt temperature estimator (°C).
+ */
+export function calculateUtciCelsius(
+	tempC: number,
+	relativeHumidity: number,
+	windSpeedKmh: number,
+	shortwaveRadiation = 0
+): number {
+	return calculateUtciBreakdown(tempC, relativeHumidity, windSpeedKmh, shortwaveRadiation).utciC;
+}
+
+/**
+ * Formats a concise human-readable explanation of why UTCI differs from air temperature.
+ * Example: "Wind −4°C · Sun +2°C" or "Close to air temperature".
+ */
+export function formatUtciBreakdown(breakdown: UtciBreakdown, unitSystem: UnitSystem): string {
+	const items: Array<{ label: string; deltaC: number }> = [];
+
+	if (Math.abs(breakdown.windEffectC) >= 0.4) {
+		items.push({ label: 'Wind', deltaC: breakdown.windEffectC });
+	}
+	if (Math.abs(breakdown.radiationEffectC) >= 0.4) {
+		items.push({
+			label: breakdown.radiationEffectC > 0 ? 'Sun' : 'Sky',
+			deltaC: breakdown.radiationEffectC
+		});
+	}
+	if (Math.abs(breakdown.humidityEffectC) >= 0.4) {
+		items.push({ label: 'Humidity', deltaC: breakdown.humidityEffectC });
+	}
+
+	if (items.length === 0) {
+		return 'Matches air temperature closely';
+	}
+
+	items.sort((a, b) => Math.abs(b.deltaC) - Math.abs(a.deltaC));
+
+	return items
+		.map((item) => {
+			const scaled = unitSystem === 'imperial' ? item.deltaC * 1.8 : item.deltaC;
+			const rounded = Math.round(scaled);
+			if (rounded === 0) {
+				const halfVal = Math.round(scaled * 2) / 2;
+				const sign = halfVal > 0 ? '+' : '';
+				const formatted = `${sign}${halfVal}${unitSystem === 'imperial' ? '°F' : '°C'}`.replace('-', '−');
+				return `${item.label} ${formatted}`;
+			}
+			const sign = rounded > 0 ? '+' : '';
+			const formatted = `${sign}${rounded}${unitSystem === 'imperial' ? '°F' : '°C'}`.replace('-', '−');
+			return `${item.label} ${formatted}`;
+		})
+		.join(' · ');
 }
 
 export function getThermalBand(utciCelsius: number): ThermalBand {
@@ -199,42 +269,122 @@ export function getThermalBand(utciCelsius: number): ThermalBand {
 	};
 }
 
+export function classifyPrecipKind(weatherCode: number): PrecipKind {
+	if (weatherCode === 56 || weatherCode === 57 || weatherCode === 66 || weatherCode === 67) {
+		return 'freezing';
+	}
+	if ((weatherCode >= 71 && weatherCode <= 77) || weatherCode === 85 || weatherCode === 86) {
+		return 'snow';
+	}
+	if (
+		(weatherCode >= 51 && weatherCode <= 55) ||
+		(weatherCode >= 61 && weatherCode <= 65) ||
+		(weatherCode >= 80 && weatherCode <= 82) ||
+		weatherCode >= 95
+	) {
+		return 'rain';
+	}
+	return 'none';
+}
+
 export function getWeatherCodeInfo(code: number, isDay = true): WeatherCodeInfo {
 	if (code === 0) {
 		return {
 			label: isDay ? 'Clear Sky' : 'Clear Night',
 			icon: isDay ? 'clear-day' : 'clear-night',
-			isPrecipitating: false
+			isPrecipitating: false,
+			precipKind: 'none',
+			isHeavyPrecip: false
 		};
 	}
 	if (code === 1 || code === 2) {
 		return {
 			label: code === 1 ? 'Mostly Clear' : 'Partly Cloudy',
 			icon: 'partly-cloudy',
-			isPrecipitating: false
+			isPrecipitating: false,
+			precipKind: 'none',
+			isHeavyPrecip: false
 		};
 	}
 	if (code === 3) {
-		return { label: 'Overcast', icon: 'cloudy', isPrecipitating: false };
+		return {
+			label: 'Overcast',
+			icon: 'cloudy',
+			isPrecipitating: false,
+			precipKind: 'none',
+			isHeavyPrecip: false
+		};
 	}
 	if (code === 45 || code === 48) {
-		return { label: 'Foggy', icon: 'fog', isPrecipitating: false };
-	}
-	if (code >= 51 && code <= 57) {
-		return { label: 'Light Drizzle', icon: 'drizzle', isPrecipitating: true };
-	}
-	if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) {
 		return {
-			label: code === 65 || code === 82 ? 'Heavy Rain' : 'Rain Showers',
+			label: 'Foggy',
+			icon: 'fog',
+			isPrecipitating: false,
+			precipKind: 'none',
+			isHeavyPrecip: false
+		};
+	}
+	if (code === 56 || code === 57) {
+		return {
+			label: 'Freezing Drizzle',
+			icon: 'snow',
+			isPrecipitating: true,
+			precipKind: 'freezing',
+			isHeavyPrecip: code === 57
+		};
+	}
+	if (code >= 51 && code <= 55) {
+		return {
+			label: 'Light Drizzle',
+			icon: 'drizzle',
+			isPrecipitating: true,
+			precipKind: 'rain',
+			isHeavyPrecip: false
+		};
+	}
+	if (code === 66 || code === 67) {
+		return {
+			label: code === 67 ? 'Heavy Freezing Rain' : 'Freezing Rain',
+			icon: 'snow',
+			isPrecipitating: true,
+			precipKind: 'freezing',
+			isHeavyPrecip: code === 67
+		};
+	}
+	if ((code >= 61 && code <= 65) || (code >= 80 && code <= 82)) {
+		const heavy = code === 65 || code === 82;
+		return {
+			label: heavy ? 'Heavy Rain' : 'Rain Showers',
 			icon: 'rain',
-			isPrecipitating: true
+			isPrecipitating: true,
+			precipKind: 'rain',
+			isHeavyPrecip: heavy
 		};
 	}
 	if ((code >= 71 && code <= 77) || code === 85 || code === 86) {
-		return { label: 'Snowfall', icon: 'snow', isPrecipitating: true };
+		const heavy = code === 75 || code === 86;
+		return {
+			label: heavy ? 'Heavy Snow' : 'Snowfall',
+			icon: 'snow',
+			isPrecipitating: true,
+			precipKind: 'snow',
+			isHeavyPrecip: heavy
+		};
 	}
 	if (code >= 95) {
-		return { label: 'Thunderstorm', icon: 'storm', isPrecipitating: true };
+		return {
+			label: 'Thunderstorm',
+			icon: 'storm',
+			isPrecipitating: true,
+			precipKind: 'rain',
+			isHeavyPrecip: true
+		};
 	}
-	return { label: 'Variable Skies', icon: 'partly-cloudy', isPrecipitating: false };
+	return {
+		label: 'Variable Skies',
+		icon: 'partly-cloudy',
+		isPrecipitating: false,
+		precipKind: 'none',
+		isHeavyPrecip: false
+	};
 }

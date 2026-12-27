@@ -14,11 +14,14 @@ import java.util.TimeZone;
 
 /**
  * Pure Java thermal, outfit recommendation, layering summary, and schedule delay engine
- * mirroring src/lib/utils/utci.ts and src/lib/utils/recommendation.ts. Kept free of
- * Android framework imports so it can be verified directly against shared golden vectors
- * with plain JVM JUnit tests.
+ * mirroring src/lib/utils/utci.ts, src/lib/utils/recommendation.ts, and src/lib/utils/schedule.ts.
+ * Kept free of Android framework imports so it can be verified directly against shared golden
+ * vectors with plain JVM JUnit tests.
  */
 public final class WearCastEngine {
+
+    public static final double UMBRELLA_UNSAFE_WIND_KMH = 35.0;
+    public static final double HEAVY_PRECIP_MM_PER_HOUR = 4.0;
 
     private WearCastEngine() {}
 
@@ -56,11 +59,17 @@ public final class WearCastEngine {
     public static final class OutfitResult {
         public final String tops;
         public final String bottoms;
+        public final String footwear;
         public final List<String> accessories;
         public final double perceivedUtciC;
         public final boolean isRaining;
+        public final boolean isSnowing;
+        public final boolean isFreezingPrecip;
+        public final boolean isHeavyPrecip;
         public final boolean isWindy;
+        public final boolean isUmbrellaUnsafeWind;
         public final boolean isHighUv;
+        public final String precipKind;
 
         public OutfitResult(
             String tops,
@@ -71,13 +80,51 @@ public final class WearCastEngine {
             boolean isWindy,
             boolean isHighUv
         ) {
+            this(
+                tops,
+                bottoms,
+                "Everyday Sneakers",
+                accessories,
+                perceivedUtciC,
+                isRaining,
+                false,
+                false,
+                false,
+                isWindy,
+                false,
+                isHighUv,
+                isRaining ? "rain" : "none"
+            );
+        }
+
+        public OutfitResult(
+            String tops,
+            String bottoms,
+            String footwear,
+            List<String> accessories,
+            double perceivedUtciC,
+            boolean isRaining,
+            boolean isSnowing,
+            boolean isFreezingPrecip,
+            boolean isHeavyPrecip,
+            boolean isWindy,
+            boolean isUmbrellaUnsafeWind,
+            boolean isHighUv,
+            String precipKind
+        ) {
             this.tops = tops;
             this.bottoms = bottoms;
+            this.footwear = footwear;
             this.accessories = accessories;
             this.perceivedUtciC = perceivedUtciC;
             this.isRaining = isRaining;
+            this.isSnowing = isSnowing;
+            this.isFreezingPrecip = isFreezingPrecip;
+            this.isHeavyPrecip = isHeavyPrecip;
             this.isWindy = isWindy;
+            this.isUmbrellaUnsafeWind = isUmbrellaUnsafeWind;
             this.isHighUv = isHighUv;
+            this.precipKind = precipKind;
         }
     }
 
@@ -86,12 +133,20 @@ public final class WearCastEngine {
         final double perceivedUtciC;
         final String tops;
         final boolean isRaining;
+        final boolean isSnowing;
 
-        PhaseSummary(String label, double perceivedUtciC, String tops, boolean isRaining) {
+        PhaseSummary(
+            String label,
+            double perceivedUtciC,
+            String tops,
+            boolean isRaining,
+            boolean isSnowing
+        ) {
             this.label = label;
             this.perceivedUtciC = perceivedUtciC;
             this.tops = tops;
             this.isRaining = isRaining;
+            this.isSnowing = isSnowing;
         }
     }
 
@@ -103,7 +158,7 @@ public final class WearCastEngine {
         return 0.5 * (x + Math.sqrt(x * x + smoothness));
     }
 
-    private static String formatTempFromCelsius(double tempC, boolean isMetric) {
+    public static String formatTempFromCelsius(double tempC, boolean isMetric) {
         double value = isMetric ? tempC : (tempC * 9.0 / 5.0 + 32.0);
         return Math.round(value) + (isMetric ? "°C" : "°F");
     }
@@ -112,6 +167,127 @@ public final class WearCastEngine {
         double scaled = isMetric ? Math.abs(deltaC) : Math.abs(deltaC) * (9.0 / 5.0);
         long rounded = Math.max(1L, Math.round(scaled));
         return rounded + (isMetric ? "°C" : "°F");
+    }
+
+    /**
+     * Mirror of src/lib/utils/utci.ts#classifyPrecipKind.
+     */
+    public static String classifyPrecipKind(int weatherCode) {
+        if (weatherCode == 56 || weatherCode == 57 || weatherCode == 66 || weatherCode == 67) {
+            return "freezing";
+        }
+        if ((weatherCode >= 71 && weatherCode <= 77) || weatherCode == 85 || weatherCode == 86) {
+            return "snow";
+        }
+        if (
+            (weatherCode >= 51 && weatherCode <= 65) ||
+            (weatherCode >= 80 && weatherCode <= 82) ||
+            weatherCode >= 95
+        ) {
+            return "rain";
+        }
+        return "none";
+    }
+
+    /**
+     * Mirror of isHeavyPrecip flags in src/lib/utils/utci.ts#getWeatherCodeInfo.
+     */
+    public static boolean isHeavyPrecipCode(int weatherCode) {
+        return (
+            weatherCode == 65 ||
+            weatherCode == 67 ||
+            weatherCode == 75 ||
+            weatherCode == 82 ||
+            weatherCode == 86 ||
+            weatherCode >= 95
+        );
+    }
+
+    /**
+     * Mirror of src/lib/utils/recommendation.ts#resolveDominantPrecipKind.
+     */
+    public static String resolveDominantPrecipKind(int[] weatherCodes) {
+        if (weatherCodes == null || weatherCodes.length == 0) return "none";
+        String dominant = "none";
+        for (int code : weatherCodes) {
+            String kind = classifyPrecipKind(code);
+            if ("freezing".equals(kind)) return "freezing";
+            if ("snow".equals(kind)) {
+                dominant = "snow";
+            } else if ("rain".equals(kind) && "none".equals(dominant)) {
+                dominant = "rain";
+            }
+        }
+        return dominant;
+    }
+
+    /**
+     * Human-readable weather condition label for the Home Screen Widget.
+     */
+    public static String getConditionLabel(int code) {
+        if (code == 0) return "Clear Sky";
+        if (code <= 2) return "Partly Cloudy";
+        if (code == 3) return "Overcast";
+        if (code == 45 || code == 48) return "Foggy";
+        if (code == 56 || code == 57) return "Freezing Drizzle";
+        if (code >= 51 && code <= 55) return "Drizzle";
+        if (code == 66 || code == 67) return "Freezing Rain";
+        if (code == 65) return "Heavy Rain";
+        if (code >= 61 && code <= 63) return "Rain";
+        if (code == 75) return "Heavy Snow";
+        if (code >= 71 && code <= 77) return "Snowfall";
+        if (code == 82) return "Heavy Showers";
+        if (code >= 80 && code <= 81) return "Rain Showers";
+        if (code == 85 || code == 86) return "Snow Showers";
+        if (code >= 95) return "Thunderstorm";
+        return "Cloudy";
+    }
+
+    /**
+     * Resolves out-of-house [startHour, endHour] from schedulePreset/custom hours matching
+     * src/lib/utils/preferences-model.ts#resolveScheduleWindow.
+     */
+    public static int[] resolveScheduleWindowHours(
+        String schedulePreset,
+        int customStart,
+        int customEnd,
+        int fallbackStartHour
+    ) {
+        String preset = schedulePreset != null ? schedulePreset : "now";
+        if ("commute".equals(preset)) {
+            return new int[] { 7, 19 };
+        }
+        if ("workday".equals(preset)) {
+            return new int[] { 8, 18 };
+        }
+        if ("evening".equals(preset)) {
+            return new int[] { 17, 23 };
+        }
+        if ("custom".equals(preset)) {
+            int start = Math.max(0, Math.min(22, customStart));
+            int end = Math.max(start + 1, Math.min(23, customEnd));
+            return new int[] { start, end };
+        }
+        int start = Math.min(20, Math.max(6, fallbackStartHour));
+        return new int[] { start, 22 };
+    }
+
+    /**
+     * Exact mirror of src/lib/utils/schedule.ts#notificationIdForDate (YYYYMMDD int)
+     * so daily fresh WorkManager notifications replace that day's offline fallback alarm.
+     */
+    public static int notificationIdForDate(String yyyyMmDd) {
+        if (yyyyMmDd != null && yyyyMmDd.length() >= 10) {
+            try {
+                int y = Integer.parseInt(yyyyMmDd.substring(0, 4));
+                int m = Integer.parseInt(yyyyMmDd.substring(5, 7));
+                int d = Integer.parseInt(yyyyMmDd.substring(8, 10));
+                return y * 10000 + m * 100 + d;
+            } catch (NumberFormatException ignored) {
+                // Fall back below
+            }
+        }
+        return 7001;
     }
 
     /**
@@ -175,7 +351,7 @@ public final class WearCastEngine {
     }
 
     /**
-     * Exact mirror of src/lib/utils/recommendation.ts#getPointRecommendation.
+     * Backward-compatible 5-arg overload delegating to the full precipitation-aware engine.
      */
     public static OutfitResult evaluateOutfit(
         double utciC,
@@ -184,75 +360,186 @@ public final class WearCastEngine {
         double uvIndex,
         OutfitConfig cfg
     ) {
+        return evaluateOutfit(utciC, precipProb, windKmh, uvIndex, -1, 0.0, null, cfg);
+    }
+
+    /**
+     * Exact mirror of src/lib/utils/recommendation.ts#getPointRecommendation.
+     */
+    public static OutfitResult evaluateOutfit(
+        double utciC,
+        int precipProb,
+        double windKmh,
+        double uvIndex,
+        int weatherCode,
+        double precipMm,
+        String precipKindOverride,
+        OutfitConfig cfg
+    ) {
         double metabolicShift = "active".equals(cfg.activityProfile)
             ? 5.5
             : "commute".equals(cfg.activityProfile) ? 2.0 : 0.0;
         double perceivedUtciC = round1(utciC - cfg.sensitivityC + metabolicShift);
 
-        boolean isRaining = precipProb >= cfg.umbrellaProb;
+        String codePrecipKind =
+            (precipKindOverride != null && !precipKindOverride.isEmpty())
+                ? precipKindOverride
+                : (weatherCode >= 0 ? classifyPrecipKind(weatherCode) : "none");
+
+        boolean hasMeaningfulPrecip =
+            precipProb >= cfg.umbrellaProb ||
+            precipMm >= 0.4 ||
+            !"none".equals(codePrecipKind);
+
+        boolean isFreezingPrecip = hasMeaningfulPrecip && "freezing".equals(codePrecipKind);
+        boolean isSnowing = hasMeaningfulPrecip && "snow".equals(codePrecipKind);
+        boolean isLiquidRain = hasMeaningfulPrecip && !isSnowing && !isFreezingPrecip;
+        boolean isPrecip = isLiquidRain || isSnowing || isFreezingPrecip;
+        boolean isHeavyPrecip =
+            isPrecip &&
+            (precipMm >= HEAVY_PRECIP_MM_PER_HOUR ||
+                (weatherCode >= 0 && isHeavyPrecipCode(weatherCode)));
+
         boolean isWindy = windKmh >= 24.0;
+        boolean isUmbrellaUnsafeWind = windKmh >= UMBRELLA_UNSAFE_WIND_KMH;
         boolean isHighUv = uvIndex >= 5.0;
 
-        boolean wearShorts = perceivedUtciC >= cfg.shortsTempC;
+        boolean wearShorts = perceivedUtciC >= cfg.shortsTempC && !isSnowing && !isFreezingPrecip;
         String bottoms = wearShorts ? "Shorts" : "Long Pants";
-        if (!wearShorts && perceivedUtciC <= cfg.heavyJacketTempC - 6.0) {
+        if (
+            !wearShorts &&
+            (perceivedUtciC <= cfg.heavyJacketTempC - 6.0 || (isSnowing && perceivedUtciC <= 0.0))
+        ) {
             bottoms = "Insulated / Lined Pants";
+        } else if (!wearShorts && isHeavyPrecip && isLiquidRain) {
+            bottoms = "Water-Resistant Pants";
         }
 
         String tops;
         boolean isActive = "active".equals(cfg.activityProfile);
+        boolean needsHoodedShell = isPrecip && (isUmbrellaUnsafeWind || isHeavyPrecip);
 
-        if (perceivedUtciC <= cfg.heavyJacketTempC) {
-            tops = isRaining
-                ? "Sweater & Insulated Waterproof Coat"
-                : "Sweater & Heavy Winter Coat";
+        if (perceivedUtciC <= cfg.heavyJacketTempC || isSnowing || isFreezingPrecip) {
+            if (perceivedUtciC <= cfg.heavyJacketTempC) {
+                tops = isPrecip
+                    ? "Sweater & Insulated Waterproof Coat"
+                    : "Sweater & Heavy Winter Coat";
+            } else {
+                tops = "Sweater & Insulated Waterproof Coat";
+            }
         } else if (perceivedUtciC <= cfg.jacketTempC) {
-            if (isRaining) {
-                tops = isActive ? "Long Sleeve & Rain Shell" : "Sweater & Rain Jacket";
+            if (isPrecip) {
+                if (needsHoodedShell) {
+                    tops = isActive
+                        ? "Long Sleeve & Hooded Waterproof Shell"
+                        : "Sweater & Hooded Waterproof Shell";
+                } else {
+                    tops = isActive ? "Long Sleeve & Rain Shell" : "Sweater & Rain Jacket";
+                }
             } else if (isWindy || isActive) {
                 tops = isActive ? "Long Sleeve & Wind Shell" : "Sweater & Windbreaker";
             } else {
                 tops = "Sweater & Light Jacket";
             }
         } else if (perceivedUtciC <= cfg.sweaterTempC) {
-            if (isRaining) {
-                tops = "T-Shirt & Rain Jacket";
+            if (isPrecip) {
+                tops = needsHoodedShell
+                    ? "T-Shirt & Hooded Waterproof Shell"
+                    : "T-Shirt & Rain Jacket";
             } else if (isWindy) {
                 tops = "Long Sleeve & Light Wind Shell";
             } else {
                 tops = isActive ? "Breathable Long-Sleeve Top" : "Sweater / Hoodie";
             }
         } else {
-            if (isRaining) {
-                tops = "T-Shirt & Light Rain Shell";
+            if (isPrecip) {
+                tops = needsHoodedShell
+                    ? "T-Shirt & Hooded Waterproof Shell"
+                    : "T-Shirt & Light Rain Shell";
             } else {
                 tops = isActive ? "Moisture-Wicking Tee" : "T-Shirt";
             }
         }
 
+        String footwear = "Everyday Sneakers";
+        if (isFreezingPrecip) {
+            footwear = "High-Traction Waterproof Boots";
+        } else if (isSnowing) {
+            footwear = "Waterproof Snow / Traction Boots";
+        } else if (perceivedUtciC <= cfg.heavyJacketTempC - 2.0) {
+            footwear = "Insulated Boots & Warm Socks";
+        } else if (isHeavyPrecip) {
+            footwear = "Waterproof Boots";
+        } else if (isLiquidRain) {
+            footwear = "Waterproof Shoes or Boots";
+        } else if (isActive) {
+            footwear = "Breathable Running Shoes";
+        } else if (perceivedUtciC >= cfg.shortsTempC + 5.0) {
+            footwear = "Light Breathable Sneakers or Sandals";
+        }
+
         List<String> accessories = new ArrayList<>();
-        if (perceivedUtciC <= cfg.accessoriesTempC) {
+        if (perceivedUtciC <= cfg.accessoriesTempC || isSnowing || isFreezingPrecip) {
             accessories.add("Warm Gloves");
             accessories.add("Beanie / Knit Hat");
             if (perceivedUtciC <= cfg.accessoriesTempC - 4.0) {
                 accessories.add("Scarf or Neck Gaiter");
             }
         }
-        if (isRaining) {
+        if (isLiquidRain && !isUmbrellaUnsafeWind) {
             accessories.add("Compact Umbrella");
         }
-        if (isHighUv && !isRaining) {
+        if (isHighUv && !isPrecip) {
             accessories.add("Sunglasses & SPF");
         }
+
+        String resolvedKind = isFreezingPrecip
+            ? "freezing"
+            : isSnowing ? "snow" : isLiquidRain ? "rain" : "none";
 
         return new OutfitResult(
             tops,
             bottoms,
+            footwear,
             accessories,
             perceivedUtciC,
-            isRaining,
+            isLiquidRain,
+            isSnowing,
+            isFreezingPrecip,
+            isHeavyPrecip,
             isWindy,
-            isHighUv
+            isUmbrellaUnsafeWind,
+            isHighUv,
+            resolvedKind
+        );
+    }
+
+    /**
+     * Backward-compatible 9-arg overload delegating to precipitation-aware buildDaySummary.
+     */
+    public static String buildDaySummary(
+        OutfitResult baseOutfit,
+        int[] hours,
+        double[] utcis,
+        int[] precipProbs,
+        double[] winds,
+        double[] uvs,
+        boolean[] isDays,
+        boolean isMetric,
+        OutfitConfig cfg
+    ) {
+        return buildDaySummary(
+            baseOutfit,
+            hours,
+            utcis,
+            precipProbs,
+            winds,
+            uvs,
+            isDays,
+            null,
+            null,
+            isMetric,
+            cfg
         );
     }
 
@@ -268,6 +555,8 @@ public final class WearCastEngine {
         double[] winds,
         double[] uvs,
         boolean[] isDays,
+        int[] weatherCodes,
+        double[] precipMms,
         boolean isMetric,
         OutfitConfig cfg
     ) {
@@ -281,8 +570,10 @@ public final class WearCastEngine {
             double utciSum = 0.0;
             int count = 0;
             int maxPrecip = 0;
+            double maxPrecipMm = 0.0;
             double maxWind = 0.0;
             double maxUv = 0.0;
+            List<Integer> phaseCodes = new ArrayList<>();
 
             for (int i = 0; i < len; i++) {
                 int h = hours[i];
@@ -290,21 +581,40 @@ public final class WearCastEngine {
                 utciSum += utcis[i];
                 count++;
                 maxPrecip = Math.max(maxPrecip, precipProbs[i]);
+                if (precipMms != null && i < precipMms.length) {
+                    maxPrecipMm = Math.max(maxPrecipMm, precipMms[i]);
+                }
                 maxWind = Math.max(maxWind, winds[i]);
                 if (isDays[i]) {
                     maxUv = Math.max(maxUv, uvs[i]);
+                }
+                if (weatherCodes != null && i < weatherCodes.length) {
+                    phaseCodes.add(weatherCodes[i]);
                 }
             }
 
             if (count > 0) {
                 double avgUtci = utciSum / count;
-                OutfitResult phaseOutfit = evaluateOutfit(avgUtci, maxPrecip, maxWind, maxUv, cfg);
+                int[] codeArr = new int[phaseCodes.size()];
+                for (int c = 0; c < phaseCodes.size(); c++) codeArr[c] = phaseCodes.get(c);
+                String dominantKind = resolveDominantPrecipKind(codeArr);
+                OutfitResult phaseOutfit = evaluateOutfit(
+                    avgUtci,
+                    maxPrecip,
+                    maxWind,
+                    maxUv,
+                    -1,
+                    maxPrecipMm,
+                    "none".equals(dominantKind) ? null : dominantKind,
+                    cfg
+                );
                 phases.add(
                     new PhaseSummary(
                         phaseLabels[p],
                         phaseOutfit.perceivedUtciC,
                         phaseOutfit.tops,
-                        phaseOutfit.isRaining
+                        phaseOutfit.isRaining,
+                        phaseOutfit.isSnowing || phaseOutfit.isFreezingPrecip
                     )
                 );
             }
@@ -334,7 +644,13 @@ public final class WearCastEngine {
                     warmestLower.contains("heavy winter coat") ||
                     warmestLower.contains("insulated waterproof coat");
 
-                if (!coolest.tops.equals(warmest.tops) && !warmest.isRaining && !warmestIsHeavyCoat && swingC >= 3.0) {
+                if (
+                    !coolest.tops.equals(warmest.tops) &&
+                    !warmest.isRaining &&
+                    !warmest.isSnowing &&
+                    !warmestIsHeavyCoat &&
+                    swingC >= 3.0
+                ) {
                     layeringAdvice =
                         "Feels " +
                         coolStr +
@@ -347,16 +663,19 @@ public final class WearCastEngine {
                         ") — layer so you can shed to " +
                         warmestLower +
                         ".";
-                } else if (!coolest.tops.equals(warmest.tops) && warmest.isRaining) {
+                } else if (!coolest.tops.equals(warmest.tops) && (warmest.isRaining || warmest.isSnowing)) {
                     layeringAdvice =
                         "Feels " +
                         rangeDesc +
-                        " — dress in adaptable layers and pack rain gear for " +
+                        " — dress in adaptable layers and pack " +
+                        (warmest.isSnowing ? "winter waterproof gear" : "rain gear") +
+                        " for " +
                         warmest.label.toLowerCase(Locale.US) +
                         ".";
-                } else if (coolest.isRaining && !warmest.isRaining) {
+                } else if ((coolest.isRaining || coolest.isSnowing) && !warmest.isRaining && !warmest.isSnowing) {
                     layeringAdvice =
-                        "Showers likely in the " +
+                        (coolest.isSnowing ? "Snow" : "Showers") +
+                        " likely in the " +
                         coolest.label.toLowerCase(Locale.US) +
                         " (" +
                         rangeDesc +
@@ -399,8 +718,21 @@ public final class WearCastEngine {
     }
 
     /**
+     * Pure delay calculation for the next daily morning occurrence of notificationTime
+     * (at least 60 seconds in the future) so DailyWeatherWorker refreshes live weather
+     * every morning before posting and updating the Home Screen Widget.
+     */
+    public static long computeNextDailyDelayMs(
+        String notificationTime,
+        long nowMillis,
+        TimeZone tz
+    ) {
+        return computeNextUncoveredDelayMs(notificationTime, "", nowMillis, tz);
+    }
+
+    /**
      * Pure delay calculation for the next uncovered morning worker run (coveredUntilDate + 1 day,
-     * or next local occurrence of notificationTime).
+     * or next local occurrence of notificationTime when coveredUntilDate is empty).
      */
     public static long computeNextUncoveredDelayMs(
         String notificationTime,
