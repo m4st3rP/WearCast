@@ -4,5 +4,5 @@
     <string name="title_activity_main">WearCast</string>
     <string name="package_name">com.wearcast.app</string>
     <string name="custom_url_scheme">com.wearcast.app</string>
-    <string name="widget_description">Today&apos;s outfit recommendation and UTCI felt temperature at a glance.</string>
+    <string name="widget_description">Daily outfit recommendation and UTCI felt temperature at a glance.</string>
 </resources>

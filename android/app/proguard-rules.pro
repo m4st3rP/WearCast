@@ -11,3 +11,6 @@
 -keep class com.wearcast.app.DailyWeatherWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
+
+# Keep AppWidgetProvider receiver for release builds
+-keep class com.wearcast.app.WearCastWidgetProvider { *; }
