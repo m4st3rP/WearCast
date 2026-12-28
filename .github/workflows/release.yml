@@ -197,8 +197,11 @@ jobs:
         uses: android-actions/setup-android@v4
 
       - name: Run Android JVM unit tests
+        env:
+          BASE_PATH: ""
         run: |
-          bunx cap update android
+          bun run build
+          bunx cap sync android
           cd android
           chmod +x gradlew
           ./gradlew testDebugUnitTest
