@@ -198,6 +198,7 @@ jobs:
 
       - name: Run Android JVM unit tests
         run: |
+          bunx cap update android
           cd android
           chmod +x gradlew
           ./gradlew testDebugUnitTest
