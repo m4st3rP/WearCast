@@ -2,11 +2,12 @@ name: Release Android APK
 
 on:
   push:
+    branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.0 or v1.0.0). Leave empty to auto-increment from latest tag."
+        description: "Release version (whole number, e.g. 1 or v2). Leave empty to auto-increment from latest tag."
         required: false
         type: string
         default: ""
@@ -46,7 +47,6 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
-          RUN_NUMBER: ${{ github.run_number }}
         run: |
           node --input-type=module <<'EOF'
           import fs from 'node:fs';
@@ -57,22 +57,20 @@ jobs:
           const refName = process.env.REF_NAME || '';
           const inputVersion = (process.env.INPUT_VERSION || '').trim();
           const inputPrerelease = process.env.INPUT_PRERELEASE === 'true';
-          const runNumber = parseInt(process.env.RUN_NUMBER || '1', 10) || 1;
 
-          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-          const pkgVersion = String(pkg.version || '0.0.1').trim().replace(/^v/, '');
-
-          const parseSemver = (v) => {
-            const m = String(v).replace(/^v/, '').match(/^(\d+)\.(\d+)(?:\.(\d+))?$/);
-            if (!m) return null;
-            return [parseInt(m[1], 10), parseInt(m[2], 10), m[3] ? parseInt(m[3], 10) : 0];
+          const parseWholeNumber = (v) => {
+            const m = String(v).trim().replace(/^v/i, '').match(/^([1-9]\d*)$/);
+            return m ? parseInt(m[1], 10) : null;
           };
 
-          const compareSemver = (a, b) => {
-            for (let i = 0; i < 3; i++) {
-              if (a[i] !== b[i]) return a[i] - b[i];
-            }
-            return 0;
+          const parseLegacySemverCode = (v) => {
+            const m = String(v).trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)(?:\.(\d+))?$/);
+            if (!m) return null;
+            const major = parseInt(m[1], 10);
+            const minor = parseInt(m[2], 10);
+            const patch = m[3] ? parseInt(m[3], 10) : 0;
+            const computed = major * 1000000 + minor * 1000 + patch;
+            return computed > 0 && computed <= 2100000000 ? computed : null;
           };
 
           const tagExists = (t) => {
@@ -84,75 +82,81 @@ jobs:
             }
           };
 
-          const computeNextVersion = () => {
-            const rawTags = execFileSync('git', ['tag', '-l', 'v*'], { encoding: 'utf8' })
-              .split(/\r?\n/)
-              .map((t) => t.trim())
-              .filter(Boolean);
+          const allTags = execFileSync('git', ['tag', '-l', 'v*'], { encoding: 'utf8' })
+            .split(/\r?\n/)
+            .map((t) => t.trim())
+            .filter(Boolean);
 
-            let highest = null;
-            for (const t of rawTags) {
-              const parsed = parseSemver(t);
-              if (parsed && (!highest || compareSemver(parsed, highest) > 0)) {
-                highest = parsed;
-              }
+          let highestWhole = 0;
+          let maxLegacyCode = 0;
+          for (const t of allTags) {
+            const whole = parseWholeNumber(t);
+            if (whole !== null) {
+              if (whole > highestWhole) highestWhole = whole;
+              continue;
             }
+            const legacyCode = parseLegacySemverCode(t);
+            if (legacyCode !== null && legacyCode > maxLegacyCode) {
+              maxLegacyCode = legacyCode;
+            }
+          }
 
-            const pkgParsed = parseSemver(pkgVersion) || [0, 0, 1];
-            let next;
-            if (!highest) {
-              next = [...pkgParsed];
-            } else if (compareSemver(pkgParsed, highest) > 0) {
-              next = [...pkgParsed];
-            } else {
-              next = [highest[0], highest[1], highest[2] + 1];
+          const computeNextWholeVersion = () => {
+            let next = highestWhole + 1;
+            while (tagExists(`v${next}`)) {
+              next += 1;
             }
-
-            while (tagExists(`v${next[0]}.${next[1]}.${next[2]}`)) {
-              next[2] += 1;
-            }
-            return `${next[0]}.${next[1]}.${next[2]}`;
+            return next;
           };
 
-          let rawVersion = '';
+          let versionNumber = null;
           let shouldRelease = false;
 
           if (eventName === 'workflow_dispatch') {
-            rawVersion = inputVersion || computeNextVersion();
+            if (inputVersion) {
+              versionNumber = parseWholeNumber(inputVersion);
+              if (versionNumber === null) {
+                console.error(`Version must be a positive whole number (e.g. 1 or v2), got: "${inputVersion}"`);
+                process.exit(1);
+              }
+            } else {
+              versionNumber = computeNextWholeVersion();
+            }
             shouldRelease = true;
           } else if (eventName === 'push' && refType === 'tag') {
-            rawVersion = refName;
+            versionNumber = parseWholeNumber(refName);
+            if (versionNumber === null) {
+              console.error(`Tag must be a positive whole number (e.g. v1, v2), got: "${refName}"`);
+              process.exit(1);
+            }
             shouldRelease = true;
-          }
+          } else if (eventName === 'push' && refType === 'branch' && refName === 'main') {
+            const headWholeTags = execFileSync('git', ['tag', '--points-at', 'HEAD', 'v*'], { encoding: 'utf8' })
+              .split(/\r?\n/)
+              .map((t) => parseWholeNumber(t))
+              .filter((n) => n !== null);
 
-          const versionName = rawVersion.replace(/^v/, '');
-          const tag = `v${versionName}`;
-
-          if (shouldRelease && !/^v[0-9A-Za-z._-]+$/.test(tag)) {
-            console.error(`Invalid release tag derived: "${tag}"`);
-            process.exit(1);
-          }
-
-          let versionCode = runNumber;
-          const semverMatch = versionName.match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
-          if (semverMatch) {
-            const major = parseInt(semverMatch[1], 10);
-            const minor = parseInt(semverMatch[2], 10);
-            const patch = semverMatch[3] ? parseInt(semverMatch[3], 10) : 0;
-            const computed = major * 1000000 + minor * 1000 + patch;
-            if (computed > 0 && computed <= 2100000000) {
-              versionCode = computed;
+            if (headWholeTags.length > 0) {
+              versionNumber = Math.max(...headWholeTags);
+              shouldRelease = false;
+              console.log(`HEAD is already tagged with v${versionNumber}; skipping duplicate release.`);
+            } else {
+              versionNumber = computeNextWholeVersion();
+              shouldRelease = true;
             }
           }
 
-          const isPrerelease = inputPrerelease || versionName.includes('-');
+          const versionName = versionNumber !== null ? String(versionNumber) : '';
+          const tag = versionName ? `v${versionName}` : '';
+          // Keep Android versionCode strictly monotonic even if legacy semver tags existed before whole-number versioning
+          const versionCode = versionNumber !== null ? maxLegacyCode + versionNumber : 1;
 
           const out = [
             `should_release=${shouldRelease}`,
             `tag=${tag}`,
             `version_name=${versionName}`,
             `version_code=${versionCode}`,
-            `is_prerelease=${isPrerelease}`
+            `is_prerelease=${inputPrerelease}`
           ].join('\n') + '\n';
 
           fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
