@@ -3,11 +3,25 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Monochrome status bar icon: shirt silhouette + sun dot -->
+    <!-- Monochrome status bar icon: Horizon Hanger + rising sun + horizon bar -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M10.4,6.2C10.4,5.1 11.1,4.3 12,4.3C12.9,4.3 13.6,5 13.6,5.9C13.6,6.7 13.2,7.2 12.4,7.5C12.1,7.6 12,7.9 12,8.2V9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,9L4.2,14.8C3.5,15.3 3.9,16.3 4.7,16.3H19.3C20.1,16.3 20.5,15.3 19.8,14.8L12,9Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M18.5,5.5m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0" />
+        android:pathData="M9.1,15.5A2.9,2.9 0,0 1,14.9 15.5Z" />
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M15.5,7C14.7,8.4 13.5,9.2 12,9.2C10.5,9.2 9.3,8.4 8.5,7L4.5,9.3L6.2,12.7L7.5,12.1V19.5C7.5,20.1 7.9,20.5 8.5,20.5H15.5C16.1,20.5 16.5,20.1 16.5,19.5V12.1L17.8,12.7L19.5,9.3L15.5,7Z" />
+        android:pathData="M6.4,18.4H17.6A0.9,0.9 0,0 1,18.5 19.3A0.9,0.9 0,0 1,17.6 20.2H6.4A0.9,0.9 0,0 1,5.5 19.3A0.9,0.9 0,0 1,6.4 18.4Z" />
 </vector>

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="wc3-bg" x1="32" y1="24" x2="480" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E6EDF7" />
+    </linearGradient>
+    <linearGradient id="wc3-warm" x1="120" y1="156" x2="392" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#F97316" />
+    </linearGradient>
+    <linearGradient id="wc3-mild" x1="112" y1="232" x2="400" y2="296" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#0D9488" />
+    </linearGradient>
+    <linearGradient id="wc3-cool" x1="112" y1="308" x2="400" y2="378" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#0B3AA8" />
+    </linearGradient>
+    <linearGradient id="wc3-sun" x1="340" y1="112" x2="396" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#wc3-bg)" />
+  <circle cx="366" cy="142" r="28" fill="url(#wc3-sun)" />
+  <path d="M126 218C126 202.5 136.6 189.1 151.6 185.6L242 164.6C251.2 162.5 260.8 162.5 270 164.6L360.4 185.6C375.4 189.1 386 202.5 386 218C386 234.8 370.4 247.3 354 243.5L263.6 222.5C258.6 221.3 253.4 221.3 248.4 222.5L158 243.5C141.6 247.3 126 234.8 126 218Z" fill="url(#wc3-warm)" />
+  <path d="M114 288C114 272.5 124.6 259.1 139.6 255.6L242 231.8C251.2 229.7 260.8 229.7 270 231.8L372.4 255.6C387.4 259.1 398 272.5 398 288C398 304.8 382.4 317.3 366 313.5L263.6 289.7C258.6 288.5 253.4 288.5 248.4 289.7L146 313.5C129.6 317.3 114 304.8 114 288Z" fill="url(#wc3-mild)" />
+  <path d="M114 358C114 342.5 124.6 329.1 139.6 325.6L242 301.8C251.2 299.7 260.8 299.7 270 301.8L372.4 325.6C387.4 329.1 398 342.5 398 358C398 374.8 382.4 387.3 366 383.5L263.6 359.7C258.6 358.5 253.4 358.5 248.4 359.7L146 383.5C129.6 387.3 114 374.8 114 358Z" fill="url(#wc3-cool)" />
+</svg>

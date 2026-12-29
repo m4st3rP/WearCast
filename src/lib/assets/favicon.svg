@@ -1,23 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="16" fill="#0F62FE" />
-  <circle cx="43" cy="21" r="7" fill="#FBBF24" />
-  <path
-    d="M19 44V26.5L26 22H38L45 26.5V44C45 45.1046 44.1046 46 43 46H21C19.8954 46 19 45.1046 19 44Z"
-    fill="#FFFFFF"
-    fill-opacity="0.96"
-  />
-  <path
-    d="M27.5 22C28.3 25.2 30 27 32 27C34 27 35.7 25.2 36.5 22"
-    stroke="#0F62FE"
-    stroke-width="2.5"
-    stroke-linecap="round"
-  />
-  <path
-    d="M14.5 31.5L19 26.5V35.5L15.8 34.5C14.7 34.1 14 32.7 14.5 31.5Z"
-    fill="#DBEAFE"
-  />
-  <path
-    d="M49.5 31.5L45 26.5V35.5L48.2 34.5C49.3 34.1 50 32.7 49.5 31.5Z"
-    fill="#DBEAFE"
-  />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="wc-fav-bg" x1="48" y1="32" x2="464" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E6FFF" />
+      <stop offset="55%" stop-color="#0F52D6" />
+      <stop offset="100%" stop-color="#082A78" />
+    </linearGradient>
+    <radialGradient id="wc-fav-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(256 268) rotate(90) scale(210 230)">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#60A5FA" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="wc-fav-dawn" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(256 296) rotate(90) scale(112 140)">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="wc-fav-sun" x1="256" y1="224" x2="256" y2="322" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="55%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#F97316" />
+    </linearGradient>
+    <linearGradient id="wc-fav-hanger" x1="136" y1="124" x2="376" y2="332" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E6F0FF" />
+    </linearGradient>
+    <linearGradient id="wc-fav-horizon" x1="164" y1="351" x2="348" y2="351" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD" />
+      <stop offset="50%" stop-color="#7DD3FC" />
+      <stop offset="100%" stop-color="#5EEAD4" />
+    </linearGradient>
+    <clipPath id="wc-fav-sun-clip">
+      <rect x="184" y="216" width="144" height="92" />
+    </clipPath>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#wc-fav-bg)" />
+  <rect width="512" height="512" rx="112" fill="url(#wc-fav-glow)" />
+  <rect width="512" height="512" rx="112" fill="url(#wc-fav-dawn)" />
+  <g clip-path="url(#wc-fav-sun-clip)">
+    <circle cx="256" cy="298" r="56" fill="url(#wc-fav-sun)" />
+  </g>
+  <path d="M230 156C230 138.3 241.6 126 256 126C270.4 126 282 137.6 282 152C282 163.4 275 172.1 263 177.2C258.4 179.2 256 182.6 256 187.5V200" stroke="url(#wc-fav-hanger)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M256 200L142 287C132.5 294.2 137.6 309 149.6 309H362.4C374.4 309 379.5 294.2 370 287L256 200Z" stroke="url(#wc-fav-hanger)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" />
+  <rect x="164" y="342" width="184" height="18" rx="9" fill="url(#wc-fav-horizon)" />
 </svg>

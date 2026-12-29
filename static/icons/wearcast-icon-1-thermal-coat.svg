@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="wc1-bg" x1="48" y1="32" x2="464" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E6FFF" />
+      <stop offset="55%" stop-color="#0F52D6" />
+      <stop offset="100%" stop-color="#082A78" />
+    </linearGradient>
+    <radialGradient id="wc1-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(340 168) rotate(135) scale(240)">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.42" />
+      <stop offset="100%" stop-color="#60A5FA" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="wc1-sun" x1="292" y1="120" x2="380" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    <linearGradient id="wc1-left" x1="132" y1="204" x2="252" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E6EEF9" />
+    </linearGradient>
+    <linearGradient id="wc1-right" x1="260" y1="204" x2="384" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0EEFF" />
+      <stop offset="100%" stop-color="#B8D4FE" />
+    </linearGradient>
+    <linearGradient id="wc1-collar" x1="212" y1="196" x2="300" y2="274" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#F97316" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#wc1-bg)" />
+  <rect width="512" height="512" fill="url(#wc1-glow)" />
+  <circle cx="336" cy="168" r="56" fill="url(#wc1-sun)" />
+  <path d="M214 198L256 268L298 198H214Z" fill="url(#wc1-collar)" />
+  <path d="M206 196L134 232C122.4 237.8 116 250.2 117.8 263L126 322C127.6 333.5 137.4 342 149 342H164V372C164 385.3 174.7 396 188 396H248V282L206 196Z" fill="url(#wc1-left)" />
+  <path d="M306 196L378 232C389.6 237.8 396 250.2 394.2 263L386 322C384.4 333.5 374.6 342 363 342H348V372C348 385.3 337.3 396 324 396H264V282L306 196Z" fill="url(#wc1-right)" />
+  <path d="M206 196L248 282L222 292L186 206L206 196Z" fill="#FFFFFF" />
+  <path d="M306 196L264 282L290 292L326 206L306 196Z" fill="#EFF6FF" />
+  <rect x="248" y="280" width="16" height="116" fill="#0B3B9E" fill-opacity="0.24" />
+</svg>
