@@ -1,5 +1,11 @@
 {
 	"appId": "com.wearcast.app",
 	"appName": "WearCast",
-	"webDir": "build"
+	"webDir": "build",
+	"plugins": {
+		"SystemBars": {
+			"insetsHandling": "native",
+			"hidden": false
+		}
+	}
 }

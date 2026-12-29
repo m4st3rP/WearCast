@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="wc4-bg" x1="40" y1="24" x2="472" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A6BFF" />
+      <stop offset="55%" stop-color="#0F54DB" />
+      <stop offset="100%" stop-color="#072D88" />
+    </linearGradient>
+    <radialGradient id="wc4-sheen" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(256 144) rotate(90) scale(230)">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#93C5FD" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="wc4-sun" x1="224" y1="126" x2="288" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    <linearGradient id="wc4-ribbon-front" x1="112" y1="176" x2="244" y2="378" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#EBF3FF" />
+    </linearGradient>
+    <linearGradient id="wc4-ribbon-fold" x1="230" y1="220" x2="368" y2="378" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BFDBFE" />
+      <stop offset="100%" stop-color="#93C5FD" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#wc4-bg)" />
+  <rect width="512" height="512" fill="url(#wc4-sheen)" />
+  <circle cx="256" cy="164" r="38" fill="url(#wc4-sun)" />
+  <path d="M114 196C110.2 183.6 119.5 171 132.5 171H154.6C163.3 171 170.9 176.7 173.4 185L210 306L238.5 236.2C244.8 220.8 267.2 220.8 273.5 236.2L302 306L338.6 185C341.1 176.7 348.7 171 357.4 171H379.5C392.5 171 401.8 183.6 398 196L343.6 370.2C339.2 384.4 319.6 385.6 313.5 372L256 244.2L198.5 372C192.4 385.6 172.8 384.4 168.4 370.2L114 196Z" fill="url(#wc4-ribbon-front)" />
+  <path d="M256 244.2L313.5 372C317.8 381.6 329.8 384.2 337.7 378.1L273.5 236.2C269.6 226.7 259.6 223.2 256 244.2Z" fill="url(#wc4-ribbon-fold)" />
+  <path d="M256 244.2L198.5 372C194.2 381.6 182.2 384.2 174.3 378.1L238.5 236.2C242.4 226.7 252.4 223.2 256 244.2Z" fill="#DCEBFF" />
+</svg>

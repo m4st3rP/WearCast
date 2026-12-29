@@ -772,3 +772,32 @@ test('calibration log classifies conditions, supports undo, and derives targeted
 	assert.equal(undone.length, 1);
 	assert.equal(undone[0].id, 'cal-1');
 });
+
+test('app disables fullscreen edge-to-edge overlap so status bar and bottom navigation remain clear', () => {
+	const rootDir = path.resolve(import.meta.dirname, '../../..');
+
+	const appHtml = fs.readFileSync(path.join(rootDir, 'src/app.html'), 'utf8');
+	assert.match(appHtml, /<meta\s+name="viewport"\s+content="width=device-width,\s*initial-scale=1"\s*\/>/);
+	assert.equal(appHtml.includes('viewport-fit=cover'), false);
+
+	const capConfig = fs.readFileSync(path.join(rootDir, 'capacitor.config.ts'), 'utf8');
+	assert.match(capConfig, /SystemBars\s*:/);
+	assert.match(capConfig, /insetsHandling\s*:\s*['"]native['"]/);
+	assert.match(capConfig, /hidden\s*:\s*false/);
+	assert.equal(capConfig.includes('initialViewportFitValueHint'), false);
+
+	const lightStyles = fs.readFileSync(
+		path.join(rootDir, 'android/app/src/main/res/values/styles.xml'),
+		'utf8'
+	);
+	assert.match(lightStyles, /name="android:windowFullscreen">false</);
+	assert.match(lightStyles, /name="android:windowBackground">#F7F8FA</);
+
+	const darkStyles = fs.readFileSync(
+		path.join(rootDir, 'android/app/src/main/res/values-night/styles.xml'),
+		'utf8'
+	);
+	assert.match(darkStyles, /name="android:windowFullscreen">false</);
+	assert.match(darkStyles, /name="android:windowBackground">#0D1117</);
+});
+

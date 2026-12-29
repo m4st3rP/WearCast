@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="wc5-bg" x1="56" y1="24" x2="456" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9" />
+      <stop offset="52%" stop-color="#0369A1" />
+      <stop offset="100%" stop-color="#0C3559" />
+    </linearGradient>
+    <linearGradient id="wc5-coat" x1="142" y1="186" x2="352" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E2EFFA" />
+    </linearGradient>
+    <linearGradient id="wc5-sun" x1="316" y1="122" x2="372" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    <linearGradient id="wc5-cloud" x1="268" y1="154" x2="380" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F0F9FF" />
+      <stop offset="100%" stop-color="#BAE6FD" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#wc5-bg)" />
+  <circle cx="342" cy="154" r="30" fill="url(#wc5-sun)" />
+  <path d="M192 192C192 171 209 154 230 154H256C277 154 294 171 294 192V204H192V192Z" fill="#0B3B60" fill-opacity="0.38" />
+  <path d="M195 198C204.5 216.5 222 228 243 228C264 228 281.5 216.5 291 198L339 224C350.8 230.4 357.5 243.4 356 256.8L349.6 314.8C348.4 325.7 339.2 334 328.2 334H316V362C316 374.7 305.7 385 293 385H193C180.3 385 170 374.7 170 362V334H157.8C146.8 334 137.6 325.7 136.4 314.8L130 256.8C128.5 243.4 135.2 230.4 147 224L195 198Z" fill="url(#wc5-coat)" />
+  <path d="M243 228V385" stroke="#0369A1" stroke-width="11" stroke-linecap="round" />
+  <rect x="234" y="240" width="18" height="30" rx="9" fill="#F59E0B" />
+  <path d="M288 214H358C372.4 214 384 202.4 384 188C384 174.9 374.3 164.1 361.7 162.3C356.8 148.7 343.8 139 328.5 139C309 139 293.2 154.8 293.2 174.3C293.2 175.2 293.2 176.1 293.3 177C281.5 178.8 272.5 189 272.5 201.3C272.5 208.3 279.5 214 288 214Z" fill="url(#wc5-cloud)" />
+  <path d="M304 230L297 246" stroke="#7DD3FC" stroke-width="9" stroke-linecap="round" />
+  <path d="M336 230L329 246" stroke="#7DD3FC" stroke-width="9" stroke-linecap="round" />
+</svg>
