@@ -14,3 +14,11 @@
 
 # Keep AppWidgetProvider receiver for release builds
 -keep class com.wearcast.app.WearCastWidgetProvider { *; }
+
+# Keep RoomDatabase and App Startup Initializer no-arg constructors under AGP 9 strict R8 mode
+-keep class * extends androidx.room.RoomDatabase {
+    <init>();
+}
+-keep class * extends androidx.startup.Initializer {
+    <init>();
+}
